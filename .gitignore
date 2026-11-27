@@ -1,0 +1,45 @@
+# --- Assessment material: problem statements must not be shared outside the process ---
+/*.pdf
+
+# --- Submission artefacts ---
+*.zip
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Secrets / local config ---
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# --- Harness run outputs (curated summaries go to docs/evidence/) ---
+harness/out/
+*.jsonl
+*.log
+
+# --- Local database data, if ever bind-mounted ---
+pgdata/
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

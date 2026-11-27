@@ -1,0 +1,733 @@
+# P1 — Omnichannel Inventory Reservation and Allocation: Design
+
+> Status: Phase 1 design (written before any code). Every later phase implements this document; if the
+> implementation has to deviate, this document is updated first and the change is recorded in §13.
+
+---
+
+## 0. Summary (one page)
+
+**What we build.** One service, run as two identical replicas behind a load balancer, that (1) holds a cart's
+stock for 5 minutes, (2) runs checkout as a saga (*confirm reservation → charge → allocate → confirm*), and
+(3) picks fulfilment nodes so an order ships in the fewest shipments, then the shortest total distance.
+
+**Key decisions.**
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | **PostgreSQL is the only source of truth.** No Redis, no message broker. | Every guarantee we need (row locks, transactions, unique constraints, `SKIP LOCKED` work queues) exists in one store. A second store adds dual-write problems that we would then have to solve. |
+| D2 | **Stock is held per (SKU, node) at reservation time.** The allocator runs when the cart is reserved; the checkout "allocate" step converts those exact held units into shipments. | Once money is taken, allocation **cannot fail**: the units are already held. "Charged but cannot ship" is designed out instead of compensated. It also makes the required invariant (`sold + reserved + available = initial` per SKU *and node*) directly true per row. |
+| D3 | **Zero oversell through conditional row updates** (`… WHERE available - q >= safety_stock`) under READ COMMITTED, with `CHECK` constraints as a last line of defence. | Only the rows that are actually touched are locked; there is no global or table lock. Even a code bug cannot oversell, because the database rejects the row. |
+| D4 | **Every state change is a compare-and-set** (`UPDATE … WHERE status = <expected>`). | When the HTTP handler, the expiry sweeper and the recovery worker race, exactly one wins and the others do nothing. |
+| D5 | **Payment "unknown" is a persisted state** that is resolved by querying the provider. "Not charged" is made final by a *void with tombstone* before stock is released. | A charge that is "not found" can still be in flight. Only a void makes "not charged" permanent. |
+| D6 | **Saga state lives on the order row, with a lease.** Both replicas run the same recovery worker and claim expired leases with `FOR UPDATE SKIP LOCKED`. | No leader election and no single point of recovery. A replica killed with `kill -9` is recovered by the other one, or by itself after restart. |
+| D7 | **Allocation is an exact search that tries 1, 2, 3, 4 shipments in turn, over a set of candidate nodes reduced by dominance.** The search has a deterministic effort budget and a greedy fallback. | It is provably optimal (for up to 4 shipments) whenever the budget is not exhausted, it is fast on real carts, and it gives the same answer every time. |
+| D8 | **Idempotency key claimed first; the response is stored in the same transaction as the business effect.** | A replay returns the original result, a concurrent duplicate waits for it, and a crash never leaves "effect done, response lost". |
+
+**What we deliberately leave out:** hot-SKU sharded counters (Level 3), re-optimising the allocation at
+checkout, restock and in-store sales, authentication, real geography, high availability for Postgres, and payment
+webhooks. See §11.
+
+---
+
+## 1. Understanding the problem
+
+### 1.1 In my own words
+A retailer sells scarce stock during short flash sales. Stock is spread across 205 places (5 warehouses and
+200 store backrooms). Three things went wrong:
+
+1. **Oversell.** Two buyers were given the same unit.
+2. **Split shipments.** Orders were filled line by line from the nearest node, so one order became 3–4 parcels.
+3. **Stuck stock.** Abandoned carts held stock for hours.
+
+On top of that, the payment provider sometimes does not answer, servers can be killed at any moment, and
+clients retry. The engine has to stay **exactly correct** about stock and money under all of these conditions,
+while running on two servers at once.
+
+### 1.2 Functional requirements (from the problem statement)
+| ID | Requirement |
+|---|---|
+| F1 | `POST /reservations` holds a cart's lines for 5 minutes. |
+| F2 | Expired holds return to available stock **without any API call**. |
+| F3 | `POST /checkout` runs *confirm reservation → charge → allocate → confirm order*. |
+| F4 | Every failure undoes exactly what was done before it. |
+| F5 | Payment mock: 15% decline, 5% timeout with an unknown result. |
+| F6 | Allocation: fewest shipments first, then shortest total distance. |
+| F7 | Each node keeps safety stock that online orders cannot use. |
+| F8 | Every write takes an `Idempotency-Key`. A replay returns the original result, even while the first call is still running. |
+| F9 | Runs as two replicas; either can be killed with `kill -9` during checkout. |
+
+### 1.3 Non-functional requirements
+| ID | Requirement | Source |
+|---|---|---|
+| N1 | Zero oversell across replicas, **without one global lock** on the inventory table. | Hard core |
+| N2 | Stock conservation per SKU and node: `sold + reserved + available = initial`. | Definition of done |
+| N3 | No node below safety stock; no allocation to a node without stock. | Definition of done |
+| N4 | After a replica is killed mid-run, reserved stock reaches 0 within 6 minutes. | Definition of done |
+| N5 | 5,000 concurrent checkouts across 50 SKUs and about 1,200 units must not break any invariant. | Definition of done |
+| N6 | Allocation produces a split-shipment rate strictly below greedy (Level 2). | Definition of done |
+| N7 | Allocation is deterministic and has a stated cost bound. | Hard core |
+| N8 | Money is never taken without an order, and an order is never confirmed without money. | Rubric ("money that does not add up") |
+
+### 1.4 What the evaluator will most likely examine
+1. The **live harness run**: any oversell or broken conservation is an *automatic fail*.
+2. The **last-unit race** on two replicas: exactly one 201 and one 409.
+3. The **payment-unknown** path: stock is not released early, and there is no double charge.
+4. **`kill -9` mid-saga**: who resumes, and from what persisted state.
+5. **Idempotent replay** of 500 keys: identical responses and no new orders.
+6. **Allocation quality** against the printed greedy baseline, and the cost of the search.
+7. Whether this document **matches the code** and names the hard core up front.
+
+---
+
+## 2. The hard core
+
+### H1 — Zero oversell across replicas without a global lock
+- **Challenge.** Two replicas decrement the same stock at the same moment. A "read, check, write" sequence
+  lets both read `available = 1`, both pass the check, and both write.
+- **Why it is hard.** Correctness must hold across processes, so in-memory locks are useless. A global lock
+  is explicitly forbidden and would also destroy throughput.
+- **Approach.** One row per (SKU, node). Reserve with a single **conditional decrement**:
+  `UPDATE stock SET available = available - q, reserved = reserved + q WHERE sku = ? AND node_id = ? AND available - q >= safety_stock`.
+  Under READ COMMITTED, if the row is locked by another transaction, Postgres waits and then
+  **re-evaluates the WHERE clause on the newly committed row version**. So the second buyer sees
+  `available = 0` and gets 0 rows updated. Multi-row reservations lock rows in sorted `(sku, node_id)` order
+  so they can never deadlock with each other. `CHECK` constraints on `stock` reject any row that would break
+  conservation or safety stock, even if application code is wrong.
+- **Alternatives rejected.**
+
+| Alternative | Why not |
+|---|---|
+| `SERIALIZABLE` isolation | Correct, but on hot SKUs most transactions abort and retry. Retry storms during a flash sale. |
+| `SELECT … FOR UPDATE` then `UPDATE` | Same safety, one more round trip, and the lock is held longer. |
+| Lock all of a SKU's rows, then plan the allocation | No retries, but every SKU becomes a mutex. This is the hot-SKU bottleneck the problem warns about. |
+| Optimistic version column | Works, but aborts even when stock is still sufficient. A conditional decrement only fails when stock truly ran out. |
+| Redis counters (Lua) | Fast, but becomes a second source of truth that must agree with Postgres. Losing Redis on a restart would oversell. |
+
+### H2 — Payment timeout means "unknown", not success and not failure
+- **Challenge.** After a timeout the card may or may not have been charged. Releasing stock risks charging a
+  customer for nothing. Confirming risks shipping goods that were not paid for. Retrying the charge blindly
+  risks charging twice.
+- **Why it is hard.** "Not found at the provider" is **not** proof of "not charged": the original request may
+  still be in flight and arrive later.
+- **Approach.**
+  1. Every charge uses `payment_ref = order_id`. The provider (our mock) deduplicates by `payment_ref`, so
+     retrying a charge or querying it is always safe.
+  2. On timeout, the order moves to `PAYMENT_UNKNOWN`. Stock stays held, and the client gets `202` with the
+     order ID.
+  3. The recovery worker queries `GET /charges/{ref}`:
+     - `CHARGED` → continue to allocation.
+     - `DECLINED` → fail and release.
+     - `NOT_FOUND` → **void first** (`POST /charges/{ref}/void` writes a tombstone so any late charge with this
+       ref is rejected), then fail and release.
+  4. **Deadline.** If the provider cannot be reached for `UNKNOWN_DEADLINE` (60 s), the order moves to
+     `VOIDING`. Stock is released immediately, and the worker keeps retrying the void, which refunds the
+     charge if one happened. Inventory is never held hostage by an unavailable provider. A late charge is
+     always reversed.
+- **Why this over alternatives.** "Hold until the provider answers" can lock flash-sale stock indefinitely,
+  which is the exact business complaint. "Assume failure after timeout" can charge customers for nothing.
+  Query, then void, then deadline gives exact money and bounded stock holding.
+
+### H3 — Allocation is a set-cover problem
+- **Challenge.** Choose nodes so the order ships in the fewest shipments, then the shortest total distance,
+  without ever touching safety stock.
+- **Why it is hard.** Minimum set cover is NP-hard. Greedy "nearest node per line" splits shipments, as the
+  PDF's W1/S7/W2 example shows. Quantities can also force a line to be split across nodes.
+- **Approach.** Exact search by increasing number of shipments k = 1…4, over a candidate set reduced by
+  **K-dominance**. The search has a deterministic effort budget and a greedy fallback. Full analysis in §8.
+- **Why.** Carts are small (few lines). Dominance pruning provably keeps an optimal answer and shrinks 205
+  nodes to a few dozen, so the exact search is cheap. An ILP solver would also be exact but is a heavy
+  dependency, hard to bound, and hard to explain.
+
+### H4 — Saga recovery after a crash
+- **Challenge.** A replica is killed with `kill -9` at any instruction: before charging, during the charge,
+  after a successful charge, or during allocation. Nothing in memory survives.
+- **Why it is hard.** The charge is an external side effect that cannot be wrapped in a database transaction.
+  Recovery must neither lose the order nor repeat the charge.
+- **Approach.**
+  - **Persisted state.** The order row holds `status`, `payment_ref`, `lease_owner`, `lease_until` and
+    `unknown_since`; `order_events` holds the transition history. Every step is persisted **before** the next
+    step's side effect.
+  - **Who resumes.** A saga worker inside every replica. Each second it claims orders in a non-terminal state
+    whose lease has expired (`FOR UPDATE SKIP LOCKED`) and resumes them from their persisted status.
+  - **Why resuming is safe.** Every step is idempotent: the charge is deduplicated by `payment_ref`, and every
+    transition is a compare-and-set. Running a step twice has the same effect as running it once.
+  - **Pivot.** The charge is the saga's point of no return. Before a successful charge, failures roll
+    **backward** (release stock). After it, failures roll **forward** (retry allocation until it completes).
+    Allocation cannot fail for lack of stock because the units were held at reservation (D2).
+
+---
+
+## 3. Assumptions and how they shape the design
+
+| # | Gap in the problem statement | Assumption | Effect on design |
+|---|---|---|---|
+| A1 | How is "distance" defined? | Each order has a delivery `zone`. A table gives the km from every node to every zone. Total distance = sum of the km of the nodes used (one shipment per node). | Allocation cost = (number of nodes, sum of km). The PDF's km examples map directly onto it. |
+| A2 | Where is stock held between reservation and checkout? | At (SKU, node) level, chosen by the allocator at reservation time. | D2. The checkout "allocate" step finalises the held units into shipments rather than searching again. |
+| A3 | Does checkout require a prior reservation? | `POST /checkout` takes either a `reservation_id` **or** inline `{zone, lines}`. Inline means reserve and check out in one request. | Covers the "two shoppers check out in the same millisecond" example. The 409 comes from whichever step reserves stock. |
+| A4 | Can one line be split across nodes? | Yes, when no single node has enough. Each node used is one shipment. | The allocator handles quantities, not only presence. |
+| A5 | What is safety stock? | A per-(SKU, node) count that online orders can never take. There are no in-store sales in scope. | Enforced in the conditional update and in a `CHECK` constraint. |
+| A6 | Is a reservation all-or-nothing? | Yes. A cart is either fully held or rejected with 409. | One transaction per reservation; no partial holds to clean up. |
+| A7 | Which clock decides expiry? | Database time (`now()`) only, never the app server clock. | Two replicas cannot disagree about whether a hold has expired. |
+| A8 | Does starting checkout extend the 5-minute hold? | Once checkout starts, the reservation leaves `HELD`, so the expiry sweeper no longer applies. Its lifetime is then bounded by the saga (lease plus payment deadline). | Removes the sweeper-vs-checkout race (§7.5). |
+| A9 | What does "replay returns the original result" mean if the first call never answered (crash)? | **The first response ever sent to a client for a key is stored and becomes permanent.** If no response was ever sent, the saga's eventual outcome is stored. | One rule covers normal replays, concurrent duplicates and crashes. |
+| A10 | Same key, different body? | Rejected with `422 IDEMPOTENCY_KEY_REUSED`. Keys are scoped per endpoint and kept for 24 h. | A request fingerprint (hash) is stored with the key. |
+| A11 | What does the panel kill? | One app replica. Postgres and the payment provider stay up (a provider outage is still handled, §9). | Postgres is a single instance; its high availability is out of scope (§11). |
+| A12 | Currency and amounts | One currency, integer minor units; prices come from a `skus` table. | No floating-point money anywhere. |
+| A13 | What does "5,000 concurrent" mean? | 5,000 requests with up to about 200 in flight. | Connection pools and timeouts are sized for this. |
+| A14 | When does the "after 6 minutes" check start? | After the load stops. | Bound proven in §7.8. |
+| A15 | Where does stock come from? | The harness seeds it directly in the database. There is no restock or seed API. | `initial` is a fixed baseline per row. A restock would raise `initial` and `available` together. Because seeding is not an API, "every write takes an Idempotency-Key" applies to every endpoint that exists. |
+| A16 | What can the payment provider do? | The provider (1) deduplicates charges by a client-supplied `payment_ref`, (2) answers a status query by `payment_ref`, and (3) supports a void that refunds a captured charge or, for an unseen ref, records a tombstone that rejects any later charge. Real providers offer the same primitives (idempotency keys, retrieve, cancel/refund). For a timed-out charge, the mock **records the outcome before delaying its reply**: this models "the provider charged but the response was lost". | H2 relies on these three primitives. The harness mock must implement them exactly. |
+| A17 | Is `POST /allocations/preview` a write? | No. It reads stock and changes nothing, so it does not take an idempotency key. | The harness can compare optimal and greedy plans on the same stock without side effects. |
+
+---
+
+## 4. Architecture
+
+### 4.1 Component diagram
+```
+                         clients / harness
+                                │  HTTP :8080
+                        ┌───────▼────────┐
+                        │  nginx (LB)    │  round-robin, no session affinity
+                        └───┬────────┬───┘
+                 ┌──────────▼──┐  ┌──▼──────────┐
+                 │ replica app1│  │ replica app2│   identical images, stateless
+                 │─────────────│  │─────────────│
+                 │ API layer   │  │ API layer   │   validation, idempotency, routing
+                 │ Reservation │  │ Reservation │   allocation + conditional holds
+                 │ Checkout    │  │ Checkout    │   saga steps (CAS transitions)
+                 │ Allocator   │  │ Allocator   │   pure function, no I/O
+                 │ Sweeper  ⟳  │  │ Sweeper  ⟳  │   expires HELD reservations (1 s)
+                 │ SagaWorker ⟳│  │ SagaWorker ⟳│   recovery + payment reconciliation (1 s)
+                 └──┬───────┬──┘  └──┬───────┬──┘
+                    │ SQL   │ HTTP   │ SQL   │ HTTP
+            ┌───────▼───────┴────────▼──┐  ┌─▼─────────────────────────┐
+            │ PostgreSQL 16             │  │ Payment mock (harness/)   │
+            │ single source of truth:   │  │ charge / query / void,    │
+            │ stock, reservations,      │  │ deduplicated by           │
+            │ orders, shipments,        │  │ payment_ref               │
+            │ idempotency keys          │  └───────────────────────────┘
+            └───────────────────────────┘
+```
+- **Stack:** Python 3.13 (the same version in containers and in the local virtualenv), FastAPI, psycopg 3 with raw SQL (the locking SQL must be visible and
+  explainable), PostgreSQL 16, nginx. The replicas have no shared memory; they coordinate only through
+  Postgres.
+- **Why a modular monolith, not microservices.** Reservation, checkout and allocation share one consistency
+  boundary (the stock rows). Splitting them across services would turn local transactions into distributed
+  ones, with no benefit at this scale.
+- **Why background workers live inside each replica.** Both replicas are identical, so there is no special
+  "worker" process to lose. `SKIP LOCKED` and leases stop the two replicas from doing the same work twice.
+
+### 4.2 Request flows
+
+**Reserve** (`POST /reservations`, or the first half of an inline checkout)
+1. Claim the idempotency key (§7.3).
+2. Read a **snapshot** of sellable stock (`available - safety_stock > 0`) for the cart's SKUs, without locks.
+3. Run the allocator on the snapshot to get a plan: a list of (SKU, node, qty).
+4. In one transaction: insert the reservation and its lines, and apply the conditional decrement to each plan
+   row **in sorted order**. If any row updates 0 rows, the snapshot was stale: roll back, take a new snapshot
+   and plan again (up to 5 attempts).
+5. Store the response (201 with the plan) **in the same transaction**. If no plan exists, store and return
+   `409 OUT_OF_STOCK`.
+
+**Checkout** (`POST /checkout`)
+1. **Start (one transaction):** CAS the reservation `HELD → CHECKING_OUT` (only if `expires_at > now()`).
+   Insert the order as `PAYMENT_PENDING` with `payment_ref = order_id` and a 10 s lease, and link the
+   idempotency key to the order. An inline checkout creates the reservation directly in `CHECKING_OUT`.
+2. **Charge (outside any transaction):** `POST /charges` with a 2 s timeout. A database transaction is never
+   held open across an HTTP call.
+3. Act on the outcome:
+   - **Approved** → CAS to `PAID`, then step 4.
+   - **Declined** → in one transaction: CAS to `PAYMENT_DECLINED`, reservation to `RELEASED`, stock returned,
+     response `402` stored.
+   - **Timeout or error** → CAS to `PAYMENT_UNKNOWN`, lease released so the worker picks it up, response `202`
+     stored.
+4. **Allocate and confirm (one transaction, in the global lock order of §7.1):** CAS order `PAID → CONFIRMED`,
+   then reservation `CHECKING_OUT → CONSUMED`, then `reserved → sold` for each held line in sorted
+   `(sku, node_id)` order, then one shipment per node, then response `201` stored.
+
+**Background (every replica, every second)**
+- **Sweeper:** expires `HELD` reservations whose `expires_at < now()` and returns their stock (§7.5).
+- **Saga worker:** claims non-terminal orders whose lease has expired and resumes them (§6.2, §7.6).
+
+### 4.3 Behaviour when a component fails
+| Component down | Effect | Why correctness holds |
+|---|---|---|
+| One replica | nginx routes to the other. The other replica's saga worker resumes the dead replica's orders once their 10 s lease expires. | All state is in Postgres; every step is idempotent. |
+| Payment provider | New checkouts end in `PAYMENT_UNKNOWN` (202). After 60 s they move to `VOIDING` and stock is released; the void is retried until the provider returns. | No order is confirmed without a confirmed charge, and no charge survives without an order. |
+| Postgres | The API returns 503; workers pause and retry. Nothing is half-applied, because every step is a single transaction. | Atomicity per step; a step is retried once the database is back. |
+| nginx | Clients cannot reach the system; no state is affected. | — |
+
+---
+
+## 5. Data model
+
+### 5.1 Entity relationships
+```
+nodes 1──* node_distances *──1 (zone)          skus 1──* stock *──1 nodes
+stock 1──* reservation_lines *──1 reservations 1──0..1 orders 1──* shipments 1──* shipment_lines
+orders 1──* order_events            idempotency_keys *──0..1 orders
+```
+
+### 5.2 Tables
+**`nodes`**: `node_id text PK`, `kind text CHECK IN ('WAREHOUSE','STORE')`, `name text`.
+
+**`node_distances`**: `zone_id text`, `node_id text FK→nodes`, `km int CHECK (km >= 0)`.
+PK `(zone_id, node_id)`.
+
+**`skus`**: `sku text PK`, `price_minor bigint CHECK (price_minor > 0)`.
+
+**`stock`** — one row per (SKU, node); the heart of the system.
+| Column | Type | Notes |
+|---|---|---|
+| `sku` | text | FK→skus |
+| `node_id` | text | FK→nodes |
+| `initial` | int | seeded baseline |
+| `available` | int | units not held or sold (includes safety stock) |
+| `reserved` | int | units held by active reservations |
+| `sold` | int | units in confirmed shipments |
+| `safety_stock` | int | units online orders can never take |
+
+PK `(sku, node_id)`, which also serves "all nodes for a SKU" lookups. **Constraints:**
+- `CHECK (available + reserved + sold = initial)`: conservation, on every row and every write.
+- `CHECK (reserved >= 0 AND sold >= 0)`.
+- `CHECK (available >= LEAST(safety_stock, initial))`: online never takes safety stock.
+
+**`reservations`**: `reservation_id uuid PK`, `zone_id text`,
+`status text CHECK IN ('HELD','CHECKING_OUT','CONSUMED','RELEASED','EXPIRED')`, `expires_at timestamptz`,
+`created_at`, `updated_at`. Partial index `(expires_at) WHERE status = 'HELD'` keeps the sweeper's query
+cheap.
+
+**`reservation_lines`**: `reservation_id uuid FK`, `sku text`, `node_id text`, `qty int CHECK (qty > 0)`.
+PK `(reservation_id, sku, node_id)`; FK `(sku, node_id) → stock`.
+
+**`orders`** — the saga state.
+| Column | Type | Notes |
+|---|---|---|
+| `order_id` | uuid PK | also used as `payment_ref` |
+| `reservation_id` | uuid UNIQUE NOT NULL FK | **one order per reservation, ever** |
+| `status` | text CHECK | see §6.2 |
+| `amount_minor` | bigint CHECK > 0 | computed from `skus` prices |
+| `card_token` | text | opaque token passed to the mock |
+| `payment_ref` | text UNIQUE | = order_id; the provider's deduplication key |
+| `unknown_since` | timestamptz NULL | start of the payment-unknown period |
+| `lease_owner` | text NULL | replica id currently driving the saga |
+| `lease_until` | timestamptz | the saga worker may claim the order after this |
+| `attempts` | int | number of worker resumptions |
+| `failure_reason` | text NULL | |
+| `created_at`, `updated_at` | timestamptz | |
+
+Partial index `(lease_until) WHERE status IN ('PAYMENT_PENDING','PAYMENT_UNKNOWN','PAID','VOIDING')`
+keeps the worker's query cheap.
+
+**`order_events`**: `event_id bigserial PK`, `order_id FK`, `from_status`, `to_status`, `actor`
+(replica + component), `detail jsonb`, `at timestamptz`. An append-only audit trail, written in the same
+transaction as each transition.
+
+**`shipments`**: `shipment_id uuid PK`, `order_id FK`, `node_id FK`, `km int`. `UNIQUE (order_id, node_id)`.
+
+**`shipment_lines`**: `shipment_id FK`, `sku`, `qty int CHECK > 0`. PK `(shipment_id, sku)`.
+
+**`idempotency_keys`**
+| Column | Type | Notes |
+|---|---|---|
+| `endpoint`, `idem_key` | text | composite PK |
+| `request_hash` | text | SHA-256 of the canonical request |
+| `status` | text CHECK IN ('IN_PROGRESS','DONE') | |
+| `response_code`, `response_body` | int, jsonb | the stored original response |
+| `order_id` | uuid NULL FK | set in the same transaction that creates the order |
+| `owner_token` | uuid | random id of the request that currently holds the claim |
+| `locked_until` | timestamptz | the owner's claim expires after this |
+| `created_at` | timestamptz | used to expire keys after 24 h |
+
+### 5.3 Invariants
+| # | Invariant | Enforced by |
+|---|---|---|
+| I1 | `available + reserved + sold = initial` per row | DB `CHECK` |
+| I2 | `available >= LEAST(safety_stock, initial)` | DB `CHECK` and the conditional update |
+| I3 | `reserved`, `sold` ≥ 0 | DB `CHECK` |
+| I4 | `stock.reserved` = sum of `reservation_lines.qty` for reservations in `HELD` or `CHECKING_OUT` on that row | Every write path updates both in one transaction; the harness checker verifies |
+| I5 | `stock.sold` = sum of `shipment_lines.qty` for that row | Same transaction in the confirm step; the harness checker verifies |
+| I6 | At most one order per reservation | `UNIQUE (orders.reservation_id)` |
+| I7 | At most one charge per order | `payment_ref` unique, and the provider deduplicates by it |
+| I8 | Order `CONFIRMED` ⇔ provider `CHARGED`, after the system settles | Saga design; the harness checker verifies against the mock |
+| I9 | One stored result per idempotency key | PK on `(endpoint, idem_key)` |
+| I10 | After the system is idle, `SUM(reserved) = 0` | Sweeper + saga worker; bound proven in §7.8 |
+
+**Why this model fits.** The invariants the evaluator checks (I1–I3) are properties of **single rows**, so the
+database enforces them on every write, whatever the application code does. The cross-table invariants
+(I4, I5) are always maintained inside one transaction, and the harness checks them independently.
+
+---
+
+## 6. State machines
+
+### 6.1 Reservation
+```
+  (reserve) ─▶ HELD ──checkout start (API)──▶ CHECKING_OUT ──allocate+confirm (API/worker)──▶ CONSUMED
+                 │                                  │
+                 │ expires_at < now() (Sweeper)     │ declined / not charged / deadline (API/worker)
+                 ▼                                  ▼
+              EXPIRED                            RELEASED
+```
+| Transition | Actor | Guard (compare-and-set) | Stock effect, same transaction |
+|---|---|---|---|
+| → HELD | API reserve | conditional decrements all succeed | available → reserved |
+| HELD → CHECKING_OUT | API checkout | `status='HELD' AND expires_at > now()` | none |
+| HELD → EXPIRED | Sweeper | `status='HELD' AND expires_at < now()` | reserved → available |
+| CHECKING_OUT → CONSUMED | API or worker | order CAS `PAID → CONFIRMED` succeeded | reserved → sold |
+| CHECKING_OUT → RELEASED | API or worker | order CAS to `PAYMENT_DECLINED` or `VOIDING` succeeded | reserved → available |
+
+Terminal states: `CONSUMED`, `EXPIRED`, `RELEASED`. Every path that holds stock ends in exactly one of them.
+
+### 6.2 Order (the checkout saga)
+```
+                         ┌──approved──▶ PAID ──allocate+confirm──▶ CONFIRMED ✔
+                         │
+ (start) ─▶ PAYMENT_PENDING ──declined──▶ PAYMENT_DECLINED ✔ (stock released)
+                         │
+                         └──timeout / handler died──▶ PAYMENT_UNKNOWN
+                                                        │ query = CHARGED  ──▶ PAID
+                                                        │ query = DECLINED ──▶ PAYMENT_DECLINED ✔
+                                                        │ query = NOT_FOUND ─┐
+                                                        │ deadline passed ───┴─▶ VOIDING (stock released)
+                                                        │                            │ void succeeded
+                                                        │                            ▼
+                                                        │                      PAYMENT_FAILED ✔
+```
+| Transition | Actor | Notes |
+|---|---|---|
+| → PAYMENT_PENDING | API | same transaction as reservation `HELD → CHECKING_OUT` |
+| PENDING → PAID | API (approved) or worker (query = CHARGED) | |
+| PENDING → PAYMENT_DECLINED | API (declined) or worker (query = DECLINED) | stock released in the same transaction |
+| PENDING → PAYMENT_UNKNOWN | API (timeout) or worker (lease expired: the handler died mid-charge) | |
+| UNKNOWN → PAID / PAYMENT_DECLINED | worker | after querying the provider |
+| UNKNOWN → VOIDING | worker | query = NOT_FOUND, or `now() - unknown_since > 60 s`; stock released in the same transaction |
+| VOIDING → PAYMENT_FAILED | worker | once the void (with tombstone) is acknowledged; a void on a captured charge refunds it |
+| PAID → CONFIRMED | API or worker | stock reserved → sold, shipments created |
+
+Terminal states: `CONFIRMED`, `PAYMENT_DECLINED`, `PAYMENT_FAILED`.
+**Inventory-terminal** states (stock already settled): the three above plus `VOIDING`.
+
+### 6.3 Idempotency key
+```
+ (claim) ─▶ IN_PROGRESS ──response stored (same txn as effect, or by worker)──▶ DONE
+                │ locked_until < now() and no order linked
+                └──▶ taken over by a retry: owner_token replaced (nothing was committed, so re-running is safe)
+```
+Every write by the owner (linking the order, storing the response) is guarded by
+`WHERE owner_token = <mine> AND status = 'IN_PROGRESS'`. An owner that lost its claim matches 0 rows and
+rolls back its whole transaction, effect included.
+
+---
+
+## 7. Consistency and concurrency
+
+### 7.1 Isolation level and lock order
+- **READ COMMITTED** everywhere. Correctness comes from conditional writes and constraints, not from snapshot
+  reads.
+- **Global lock order:** `orders` → `reservations` → `stock` rows sorted by `(sku, node_id)`. Every
+  transaction that touches more than one of these follows this order, so lock cycles (deadlocks) cannot form.
+  As a safety net, deadlock and serialization errors are retried with jittered backoff.
+- **Short transactions:** no transaction spans an HTTP call; the payment call always happens between
+  transactions.
+
+### 7.2 Preventing oversell, and the last-unit race
+Both buyers' transactions run `UPDATE … SET available = available - 1 … WHERE available - 1 >= safety_stock`
+on the same row. The first takes the row lock and commits. The second waits, re-checks the WHERE clause on
+the committed row, matches 0 rows, and its reservation rolls back → `409 OUT_OF_STOCK`. It makes no
+difference which replica handled which buyer. Example: SKU B, 1 unit, two buyers → `sold = 1`, never 2.
+
+A plan can also become stale between the snapshot and the update (stock taken at a node the plan chose).
+The failed conditional update is detected, the transaction rolls back, and the allocator replans on a fresh
+snapshot (up to 5 attempts). If the fresh snapshot shows the cart cannot be filled, the answer is
+`409 OUT_OF_STOCK`. If it can be filled but every attempt lost a race, the answer is
+`409 STOCK_CONTENDED`, which the client may retry.
+
+### 7.3 Preventing duplicate orders: idempotency
+1. **Claim:** `INSERT … (IN_PROGRESS, owner_token = <random>, locked_until = now()+30s) ON CONFLICT DO NOTHING`,
+   in its own transaction. The caller that inserts the row owns the key.
+2. **Owner** runs the business logic. Its final transaction writes the business effect **and** sets the key to
+   `DONE` with the response. They commit together or not at all. For checkout, the start transaction also
+   links `order_id` to the key. **Both writes are guarded by `owner_token`.** If a slow owner's claim expired
+   and a retry took over, the slow owner's guarded update matches 0 rows and it rolls back its effect. Without
+   this guard, a stalled request and its retry could both create a reservation for one key.
+3. **Duplicate caller:**
+   - A different `request_hash` → `422`.
+   - `DONE` → return the stored status code and body unchanged.
+   - `IN_PROGRESS` → poll every 50 ms for up to 10 s.
+   - If the claim has expired and **no order is linked**, nothing was committed, so the duplicate takes over
+     the claim (CAS on `locked_until`) and runs the request itself.
+   - If an order is linked and the wait times out, the duplicate CASes the key to `DONE` with
+     `202 {order_id, status}`. By rule A9, that becomes the permanent response.
+4. **Saga worker:** when it finishes an order whose handler died, it stores the final response for the
+   linked key, if the key is still `IN_PROGRESS`.
+
+There is one more layer: even if idempotency had a bug, `UNIQUE (orders.reservation_id)` still prevents two
+orders for one reservation.
+
+### 7.4 Preventing duplicate payment
+- `payment_ref = order_id`, and there is one order per reservation, so one cart has exactly one possible
+  charge identity.
+- The provider deduplicates on `payment_ref`: a second `POST /charges` returns the first result instead of
+  charging again.
+- The worker resolves "unknown" by **querying**, not by charging again. "Not charged" is made final by
+  **voiding** (the tombstone blocks a late charge).
+
+### 7.5 Reservation expiry vs checkout
+- Checkout's first step is a CAS `HELD → CHECKING_OUT` guarded by `expires_at > now()`. The sweeper only
+  touches rows where `status = 'HELD' AND expires_at < now()`. Both are atomic row updates, so exactly one of
+  them wins.
+- A reservation that has expired but **not yet been swept** is still rejected by checkout, because the
+  guard checks the time, not the sweeper's progress. Correctness does not depend on how often the sweeper
+  runs; only how soon stock reappears does.
+- Sweeper transaction: `SELECT … WHERE status='HELD' AND expires_at < now() … LIMIT 100 FOR UPDATE SKIP LOCKED`
+  → set those reservations to `EXPIRED` → return their stock. The stock release **adds up the quantities per
+  (sku, node) first** and then updates in sorted order. Without that aggregation, `UPDATE … FROM` would
+  apply only one of several matching lines to a row, losing stock.
+
+### 7.6 Multiple workers processing the same task
+- **Sweeper:** `SKIP LOCKED` means two replicas take disjoint batches. Each batch is one transaction, so a
+  crash rolls it back completely and a later sweep redoes it. No lease is needed.
+- **Saga worker:** claims with `FOR UPDATE SKIP LOCKED` and sets `lease_owner`/`lease_until` in the same
+  statement. A slow owner whose lease expires may overlap with a new owner. That is safe, because every step
+  is a CAS (the second attempt matches 0 rows) and the charge is deduplicated.
+- **Lease length (10 s)** exceeds the longest legitimate step (2 s payment timeout plus database time), so
+  overlaps only occur when a process stalls or dies.
+
+### 7.7 Inventory updates during failures
+Every change to stock happens in the same transaction as the state transition that justifies it
+(reservation created, expired, released or consumed). A crash at any point either commits both or neither.
+The `CHECK` constraints reject any write that would break conservation.
+
+### 7.8 Bound for "reserved reaches 0"
+After load stops:
+- `HELD` reservations expire within 300 s plus 1 s of sweep delay.
+- `CHECKING_OUT` reservations reach an inventory-terminal order state within the lease (10 s) plus the
+  provider's response time. If the provider is unreachable, they reach `VOIDING` within the 60 s deadline.
+
+Worst case ≈ 301 s, which is under the required 360 s.
+
+### 7.9 Trade-offs accepted
+- **Optimistic planning can retry under extreme contention.** Accepted in exchange for parallelism across
+  nodes. This is measured in the harness.
+- **`VOIDING` releases stock before the provider confirms the void.** A charged customer is refunded later,
+  which favours stock availability over a brief inconsistency in money. Every case is reversed and recorded
+  in `order_events`.
+- **A single Postgres instance is a single point of failure.** See §11.
+
+---
+
+## 8. Allocation
+
+### 8.1 Objective
+Given cart lines `{sku_i: q_i}`, sellable stock `s(n, i) = available − safety_stock` per node `n`, and
+`km(n)` to the order's zone:
+- choose a node set `S` and quantities `x(n, i) ≤ s(n, i)` with `Σₙ x(n, i) = q_i` for every line;
+- minimise **lexicographically** `( |S| , Σ_{n∈S} km(n) )`;
+- break remaining ties by the sorted list of node IDs, so the result is deterministic.
+
+A set `S` can supply the cart iff, for every line, `Σ_{n∈S} s(n, i) ≥ q_i`. Given a feasible minimal `S`,
+the quantities are filled nearest-first inside `S`. Every node in a minimum-size `S` receives at least one
+unit; otherwise a smaller set would also have been feasible.
+
+### 8.2 Approaches compared
+| Approach | Optimal? | Cost | Verdict |
+|---|---|---|---|
+| Nearest node per line (the current system) | No: the W1+S7 vs W2 example | O(L·N) | **Baseline only**: the harness prints its split rate |
+| Greedy set cover (most lines covered first) | No (≈ ln L approximation) | O(L²·N) | Used as the **fallback** when the search budget runs out |
+| Integer linear programming solver | Yes | unbounded; heavy dependency | Rejected: hard to bound and explain in 24 h |
+| Exhaustive search over node subsets | Yes | C(205, k) explodes at k = 3 | Rejected as-is |
+| **Increasing k + K-dominance pruning + budget** | **Yes, for k ≤ K, within budget** | see §8.4 | **Chosen** |
+
+### 8.3 The chosen algorithm
+1. **Capped coverage vector** per node: `c(n) = ( min(s(n, i), q_i) )` over the lines. Drop nodes whose
+   vector is all zeros.
+2. **K-dominance pruning (K = 4, the maximum shipments searched).** Node `A` dominates `B` if
+   `c(A) ≥ c(B)` component-wise and `(km(A), id(A)) < (km(B), id(B))`. **Drop `B` if at least K nodes
+   dominate it.**
+   *Why this is safe:* take any optimal set `S` with `|S| ≤ K` that contains `B`. At most `K − 1` of `B`'s
+   dominators can be in `S`, so some dominator `A` is outside `S`. Swapping `B` for `A` keeps every line
+   supplied (capped coverage does not drop) and does not increase distance. So an optimal set always exists
+   among the nodes that survive.
+   *Why only "at least K" dominators:* with a single dominator, a line of quantity 2 that needs two nodes
+   holding 1 unit each could be pruned wrongly. Requiring K dominators handles splits.
+3. **Single shipment:** test every surviving node alone. If any can supply the whole cart, the nearest one
+   wins. This alone solves the PDF example: W2 (40 km) is the only node holding A, B and C.
+4. **k = 2, 3, 4:** enumerate k-subsets of the survivors in a fixed order, test feasibility, keep the best
+   `(Σkm, sorted ids)`. **Stop at the first k that has any feasible set**, because fewer shipments always
+   beats shorter distance.
+5. **Budget:** at most `B = 100,000` subset evaluations. This counts work, not time, so a given input always
+   gives the same output. If the budget runs out at level k **after** a feasible k-set was found, return the
+   best one found (shipment count is still minimal; distance is not proven minimal). If it runs out before
+   any feasible set, or no set of ≤ 4 nodes works, fall back to greedy set cover. Either way the plan is
+   marked `optimal = false`.
+6. **Output:** the plan, plus an explanation (k searched, nodes considered and pruned, budget used). This is
+   enough for the Level 3 "why this node" endpoint if time allows.
+
+### 8.4 Complexity
+- Coverage vectors: O(N·L). Pruning: sort by (km, id), then compare each node with the survivors:
+  O(N·|P|·L), where `P` is the set of survivors.
+- **Survivor bound:** nodes with the same capped vector are pruned after the first K, and each component lies
+  in `0…q_i`. So `|P| ≤ K · (∏(q_i + 1) − 1)`. Example: 3 lines of quantity 1 gives `|P| ≤ 4 · 7 = 28`, so at
+  most C(28,1) + … + C(28,4) ≈ 24,000 subsets in the worst case, each O(L). That is milliseconds.
+- Large carts (many lines or large quantities) make `|P|` grow. The budget caps the work at `B·L` operations,
+  and the fallback still returns a valid plan.
+
+### 8.5 Edge cases and limits
+- **A line larger than any single node's stock** → that line is split; the search naturally needs k ≥ 2.
+- **The same SKU appearing twice in a cart** → merged into one line before planning.
+- **Safety stock**: nodes with `s(n, i) ≤ 0` contribute 0. Example: S7 with 3 units and safety 2 gives
+  `s = 1`, so a request for 2 must use another node or a split.
+- **Total sellable < demand** → `409 OUT_OF_STOCK` without searching.
+- **Limit: optimal only up to 4 shipments.** Above that, the greedy fallback is used and flagged.
+- **Limit: the plan is fixed at reservation time.** Stock freed later (for example by expiries) does not
+  improve an existing reservation.
+- **Limit: optimal per order, not across all orders.** Two concurrent orders are each planned optimally on
+  their own; a global joint plan is out of scope.
+- **Limit: tie-breaks apply among the surviving nodes.** Pruning may remove one of two equally good plans;
+  the answer is still optimal and still deterministic.
+
+### 8.6 How allocation quality is measured
+- **Split-shipment rate** = orders planned with more than one shipment ÷ orders that can be filled.
+- The harness sends the same set of orders to `POST /allocations/preview` with `strategy=greedy` and with
+  `strategy=optimal`, against the **same, unchanging stock**, so the two rates are directly comparable.
+  The set deliberately includes the PDF's trap pattern (near nodes each holding part of the cart, one
+  farther node holding all of it) alongside random carts.
+- **Greedy baseline** = for each line, the nearest node with enough sellable stock; if none has enough,
+  split nearest-first.
+
+---
+
+## 9. Failure scenarios
+
+| # | Scenario | Expected behaviour | Why correctness holds |
+|---|---|---|---|
+| 1 | Two concurrent reservations for the last unit, on different replicas | One gets 201, the other `409 OUT_OF_STOCK` | Conditional decrement re-checked after the row lock (§7.2) |
+| 2 | Plan goes stale between snapshot and write | The conditional update matches 0 rows → roll back, replan (≤ 5 attempts) | Nothing partial is committed |
+| 3 | A cart line can only be filled from safety stock | That node contributes 0; another node is chosen or the answer is 409 | Conditional update guard plus `CHECK` constraint |
+| 4 | Shopper abandons the cart | After 5 minutes the sweeper expires the hold and stock returns, with no API call | Background loop on both replicas; `SKIP LOCKED` |
+| 5 | Checkout arrives just as the hold expires | Exactly one of checkout or sweeper wins the CAS. Checkout after `expires_at` → `409 RESERVATION_NOT_ACTIVE` | Time-based guard (§7.5) |
+| 6 | Payment approved | `PAID → CONFIRMED`, shipments created, 201 | Allocation cannot fail: the units were held at reservation (D2) |
+| 7 | Payment declined | `PAYMENT_DECLINED`, stock returns to its prior level, no allocation, 402 | Release happens in the same transaction as the state change |
+| 8 | Payment timeout, card actually charged | 202 `PAYMENT_UNKNOWN` → worker query = CHARGED → `PAID → CONFIRMED` | Stock was never released while unknown |
+| 9 | Payment timeout, card not charged | Query = NOT_FOUND → void (tombstone) → `VOIDING` → `PAYMENT_FAILED`, stock released | The tombstone makes a late charge impossible |
+| 10 | Provider unreachable for a long time | After 60 s → `VOIDING`: stock released, void retried until it succeeds; any charge is refunded | Stock hold is bounded; money is eventually exact |
+| 11 | `kill -9` before the order row is committed | Nothing committed. The retry takes over the stale idempotency claim; the hold expires if no retry comes | Single-transaction steps; `owner_token` stops a stalled original from also committing |
+| 12 | `kill -9` after `PAYMENT_PENDING`, before or during the charge | Lease expires → worker treats it as UNKNOWN → query → continues as in #8 or #9. If the charge was never sent, the query returns NOT_FOUND and the order fails safely (void + release). The worker never re-sends a charge: it only queries, voids and allocates, which keeps recovery logic one-directional | Charge deduplicated by `payment_ref`; tombstone blocks a late charge |
+| 13 | `kill -9` after `PAID`, before allocation | Worker claims the order and runs allocate+confirm | Roll forward past the pivot; CAS makes it run once |
+| 14 | `kill -9` of the saga worker while resuming | Its lease expires; the other replica claims the order | Leases plus idempotent steps |
+| 15 | Both replicas down at once | When either starts again, its worker resumes all expired leases; the sweeper catches up on expired holds | State is entirely in Postgres |
+| 16 | Duplicate request after completion | The stored response is returned unchanged; no new order | Idempotency key row `DONE` |
+| 17 | Duplicate request while the first is still running | Waits (≤ 10 s) and returns the first result | Polling the `IN_PROGRESS` key |
+| 18 | Same key, different body | `422 IDEMPOTENCY_KEY_REUSED` | Stored request hash |
+| 19 | Postgres unavailable | API returns 503; workers back off and retry | Atomic steps; nothing half-applied |
+| 20 | Deadlock or serialization error | Transaction retried with jittered backoff | Global lock order makes this rare (§7.1) |
+
+---
+
+## 10. API contract
+
+All writes require an `Idempotency-Key` header; a missing key → `400`. Amounts are in integer minor units.
+
+| Method & path | Success | Errors |
+|---|---|---|
+| `POST /reservations` `{zone, lines:[{sku,qty}]}` | `201 {reservation_id, expires_at, plan}` | `409 OUT_OF_STOCK`, `409 STOCK_CONTENDED`, `400`, `422` |
+| `POST /checkout` `{reservation_id}` or `{zone, lines}`, plus `card_token` | `201 CONFIRMED {order_id, shipments}` | `402 PAYMENT_DECLINED`, `202 PAYMENT_UNKNOWN {order_id}`, `409 OUT_OF_STOCK`, `409 RESERVATION_NOT_ACTIVE`, `409 REQUEST_IN_PROGRESS` (with `Retry-After`), `422` |
+| `GET /orders/{id}` | `200 {status, shipments, events}` | `404` |
+| `GET /reservations/{id}` | `200` | `404` |
+| `GET /stock/{sku}` | `200` per-node `available/reserved/sold/safety` | `404` |
+| `POST /allocations/preview` `{zone, lines, strategy: optimal\|greedy}` | `200 {plan, explanation}` (read-only; used by the harness) | `400` |
+| `GET /healthz` | `200 {replica_id, db: ok}` | `503` |
+
+### Configuration
+| Name | Default | Purpose |
+|---|---|---|
+| `RESERVATION_TTL_SECONDS` | 300 | hold duration |
+| `PAYMENT_TIMEOUT_SECONDS` | 2 | client timeout for a charge |
+| `SAGA_LEASE_SECONDS` | 10 | ownership of an order in progress |
+| `UNKNOWN_DEADLINE_SECONDS` | 60 | when unknown payments are voided |
+| `SWEEP_INTERVAL_SECONDS` / batch | 1 / 100 | expiry sweeper |
+| `IDEMPOTENCY_WAIT_SECONDS` | 10 | how long a duplicate waits |
+| `ALLOC_MAX_SHIPMENTS` (K) / `ALLOC_BUDGET` | 4 / 100,000 | search bound |
+
+Tests set short TTLs and deadlines through these variables.
+
+---
+
+## 11. Deliberately left out
+
+| Item | Why | Remaining risk |
+|---|---|---|
+| Hot-SKU sharded counters / per-SKU queues (Level 3) | Needs its own benchmark to justify, and complicates the per-row invariant | Very hot rows serialise on one lock. Correct, but throughput is capped |
+| Re-optimising allocation at checkout | Reservation-time plans keep "allocate" from failing after payment | Plans can be slightly worse than optimal at checkout time |
+| Cancel-reservation endpoint | Not required; expiry covers abandonment | Stock returns after the TTL, not immediately |
+| Restock, in-store sales, inventory feeds | Not in the problem | `initial` is a fixed baseline |
+| Authentication, rate limiting | Not in the problem | — |
+| Real geography | Zone distance table (A1) is enough to test the objective | — |
+| Postgres high availability | Infrastructure concern beyond 24 h | Postgres is a single point of failure |
+| Payment webhooks / outbox | Polling the provider is enough for the mock | More provider calls than a push model |
+| Idempotency key clean-up job | 24 h retention noted; a cleanup job is trivial to add later | Table grows during long runs |
+
+---
+
+## 12. Implementation plan (later phases)
+
+### 12.1 Order of work and dependencies
+```
+Phase 2  Infrastructure: compose (pg, app×2, nginx, payment mock), schema, migration lock, health
+   │
+Phase 3  Allocator (pure)  ──────────────────────────────┐   no dependency on the DB: test first
+   │                                                     │
+Phase 4  Reservations + sweeper  (needs 2, 3)            │
+   │                                                     │
+Phase 5  Idempotency layer (needs 2; wraps 4 and 7)      │
+   │                                                     │
+Phase 6  Payment mock (harness/)  (independent)          │
+   │                                                     │
+Phase 7  Checkout saga + saga worker (needs 4, 5, 6)     │
+   │                                                     │
+Phase 8  Read and preview endpoints (needs 3, 7) ◀───────┘
+   │
+Phase 9  Harness: seed, load, replay, chaos, invariant checker, allocation bench
+   │
+Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean-room verification and zip
+```
+
+### 12.2 What to test first (highest risk first)
+1. **Allocator:** the PDF examples (W2 single shipment, safety stock), plus a **property test against brute
+   force** on small random instances (exact optimality), plus a determinism test (1,000 runs, same result).
+2. **Last-unit race:** 50 concurrent reservations (and inline checkouts with an always-approve card token) for
+   1 unit, split across both replicas by calling each replica directly → exactly one success, sold = 1.
+3. **Expiry:** a hold returns to stock with no API call. Many holds on the same row expire in one batch and
+   the totals still balance (catches the aggregation trap).
+4. **Idempotency:** 20 parallel identical requests give one effect and identical responses; a different body
+   gives 422.
+5. **Saga:** decline (stock back to its prior level), unknown → charged, unknown → not charged (void
+   observed), deadline → `VOIDING`.
+6. **Crash recovery:** a test-only fault-injection switch kills the process (SIGKILL) right after `PAID`; the
+   other replica must confirm the order and the key replay must return the same order.
+7. **Harness:** 5,000 checkouts → invariant checker; 500-key replay; `docker kill --signal=KILL` mid-run →
+   reserved = 0 within 6 minutes; allocation split rate vs greedy.
+
+### 12.3 If time runs short (in order of what to drop)
+1. The Level 3 explanation endpoint (keep the plan's explanation field only).
+2. `STOCK_CONTENDED` handling refinements (keep the simple retry loop).
+3. Never drop: conditional updates, `CHECK` constraints, CAS transitions, the saga worker, the idempotency
+   layer, or the invariant checker. These are what the automatic-fail criteria test.
+
+---
+
+## 13. Change log
+
+| Date | Change | Reason |
+|---|---|---|
+| 2026-11-27 | Added `owner_token` to idempotency claims; all owner writes are guarded by it (§5.2, §6.3, §7.3, §9) | A stalled request whose claim expired could commit alongside its retry, giving two effects for one key |
+| 2026-11-27 | Confirm step now follows the global lock order: order → reservation → stock (§4.2) | The previous wording updated stock before the reservation, contradicting §7.1 |
+| 2026-11-27 | Payment-provider contract made explicit (A16); the worker never re-sends a charge (§9 #12) | H2's correctness depends on deduplication, query and void-with-tombstone; these were implicit |
+| 2026-11-27 | Budget exhaustion returns the best set already found at the current k (§8.3) | Falling back to greedy could return more shipments than a set already found |
+| 2026-11-27 | Defined split-shipment rate and the comparison method (§8.6) | The Level 2 criterion needs a reproducible, like-for-like measurement |
+| 2026-11-27 | Seeding is not an API (A15); preview is read-only and exempt from idempotency keys (A17) | Keeps "every write takes an Idempotency-Key" literally true |
+| 2026-11-27 | Python 3.13 everywhere (§4.1) | Same version on the host (installed) and in containers |
+| 2026-11-27 | Header pointed at the wrong section for the change log | Internal consistency |
