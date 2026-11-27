@@ -322,3 +322,50 @@ stock rows in `(sku, node_id)` order — the global lock order. A step whose exp
   `migrate` and applied 003. A fresh clone is unaffected (no old container). Hardening (Phase 10) should make
   this deterministic, e.g. `docker compose up --build --force-recreate migrate` in the run instructions or a
   migration step that does not rely on container recreation.
+
+## Phase 8 — Read endpoints (2026-11-27)
+
+### What was built
+- `inventory/read_api.py`: `GET /stock/{sku}`, `GET /reservations/{id}`, `GET /orders/{id}`,
+  `POST /allocations/preview`; query functions `fetch_stock`, `fetch_reservation`, `fetch_order` (usable
+  in-process by tests).
+- `inventory/db.py`: `read_snapshot()` — one `REPEATABLE READ, READ ONLY` transaction per response.
+- No migration: every lookup is served by an existing primary key or index (`stock` PK leads with `sku`;
+  `reservation_lines` PK leads with `reservation_id`; `orders.reservation_id` UNIQUE; `shipments` UNIQUE
+  `(order_id, node_id)`; `order_events (order_id, event_id)`). Each endpoint is 2–3 indexed queries.
+
+### Scope decision
+DESIGN §10 lists exactly these four. No list/search endpoints: nothing in the problem statement needs them,
+and the harness checks invariants in SQL. The preview is included because it is the documented read-only way
+to compare optimal and greedy plans on the same stock (§8.6) and to answer "why this node".
+
+### Field meanings
+- **Stock**: `initial` (baseline), `available` (not held, not sold — includes safety stock), `reserved` (held by
+  HELD/CHECKING_OUT reservations), `sold` (in confirmed shipments), `safety_stock`, `sellable =
+  max(0, available − safety_stock)` (what a new online reservation can take), `on_hand = available + reserved`
+  (physically present). Always `available + reserved + sold = initial`.
+- **Reservation**: `status` is the persisted lifecycle; `checkoutable = status = HELD AND expires_at > now()`.
+  `HELD` with `checkoutable: false` means the hold has lapsed and the sweeper will release it within ~1 s.
+  `lines` = requested quantities; `allocation` = which node holds each unit (with km); `order` = linked order
+  and its current status, or null.
+- **Order**: `status`; `final` (CONFIRMED / PAYMENT_DECLINED / PAYMENT_FAILED); `payment.state` derived from the
+  status (`pending`, `unknown`, `charged`, `declined`, `voiding`, `voided`); `shipments` (only for CONFIRMED);
+  `history` = every transition with the replica/component that made it (shows recovery-completed orders).
+
+### Decisions and alternatives
+
+| Decision | Alternatives considered | Why |
+|---|---|---|
+| **One `REPEATABLE READ, READ ONLY` transaction per response** | Separate autocommit queries; one big SQL statement building JSON | Separate queries can tear (reservation CONSUMED but order still PAID — they change in one transaction; tested: never torn). One giant JSON-building statement is consistent too but hard to read and maintain. READ ONLY makes accidental writes a database error (tested) |
+| **No caching** | Cache stock per SKU | Stock changes on every reservation; any cache would need invalidation across two replicas and would break "current state". Each read is a few indexed lookups |
+| **Current state from tables, never from stored responses** | Return the idempotency record's body | The stored body is the *original* answer by design (a replayed reservation says HELD even after expiry; a checkout says 202 even after recovery confirmed it) |
+| **Report lapsed-but-unswept holds as `HELD` + `checkoutable: false`** | Pretend they are `EXPIRED` | Truthful to the persisted state; the flag tells the client what matters (checkout will refuse it) |
+| **`payment.state` from the order status, not by calling the provider** | Query the mock on every read | A read must not depend on, or load, an external system; the recovery worker keeps the two in agreement (money-consistency checks in Phase 7) |
+| **Never expose** card tokens, owner tokens, lease owner/expiry, attempt counters | — | Not needed by a client; tested by scanning 80 responses |
+| **`history.by` shows the actor (`app1/checkout`, `app2/recovery`)** | Hide it | Lets an operator see that recovery finished an order (requested: "orders completed by a recovery worker") |
+
+### Infrastructure issue (extends the Phase 7 note)
+`docker compose up --build -d --wait` built new images but **did not recreate any container** (replicas
+included) on the first run of this phase; the new routes returned 404 until a second `docker compose up -d`
+recreated everything. Reliable sequence used from here on: `docker compose build` then `docker compose up -d
+--wait`. To be addressed in Phase 10.

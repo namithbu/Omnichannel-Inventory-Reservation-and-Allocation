@@ -701,10 +701,13 @@ Replays carry `Idempotent-Replayed: true`. Amounts are in integer minor units.
 |---|---|---|
 | `POST /reservations` `{zone, lines:[{sku,qty}]}` (1–50 lines, qty 1–1000, duplicate SKUs merged) | `201 {reservation_id, status, zone, expires_at, lines, allocation:{shipments, shipment_count, total_km, quality, min_shipments_lower_bound}}` | `409 OUT_OF_STOCK {shortfalls}`, `409 STOCK_CONTENDED` (Retry-After), `422 VALIDATION_ERROR / UNKNOWN_SKU / UNKNOWN_ZONE`, `503` |
 | `POST /checkout` `{reservation_id}` or `{zone, lines}`, plus `card_token` | `201 CONFIRMED {order_id, status, reservation_id, payment_ref, amount_minor, shipments}`; `202 PAYMENT_UNKNOWN` (stock held; recovery resolves) | `402 PAYMENT_DECLINED`, `402 PAYMENT_FAILED` (stored by recovery), `404 RESERVATION_NOT_FOUND`, `409 RESERVATION_NOT_ACTIVE {reservation_status, expired}`, `409 OUT_OF_STOCK`, `409 STOCK_CONTENDED`, `409 REQUEST_IN_PROGRESS` (Retry-After), `400`/`422`, `503` |
-| `GET /orders/{id}` | `200 {status, shipments, events}` | `404` |
-| `GET /reservations/{id}` | `200` | `404` |
-| `GET /stock/{sku}` | `200` per-node `available/reserved/sold/safety` | `404` |
-| `POST /allocations/preview` `{zone, lines, strategy: optimal\|greedy}` | `200 {plan, explanation}` (read-only; used by the harness) | `400` |
+| `GET /orders/{id}` | `200 {order_id, status, final, reservation_id, amount_minor, payment:{payment_ref, state, unknown_since}, failure_reason, created_at, updated_at, shipments, history}` | `404 ORDER_NOT_FOUND`, `422` (not a UUID), `503` |
+| `GET /reservations/{id}` | `200 {reservation_id, status, checkoutable, zone, created_at, updated_at, expires_at, lines, allocation, order}` | `404 RESERVATION_NOT_FOUND`, `422`, `503` |
+| `GET /stock/{sku}` | `200 {sku, totals, nodes:[{node_id, kind, initial, available, reserved, sold, safety_stock, sellable, on_hand}]}` | `404 SKU_NOT_FOUND`, `503` |
+| `POST /allocations/preview` `{zone, lines, strategy: optimal\|greedy}` | `200 {strategy, fillable, plan, explanation}` or `{fillable:false, shortfalls}` (read-only; used by the harness) | `422 VALIDATION_ERROR / UNKNOWN_SKU / UNKNOWN_ZONE` |
+
+Reads run in one `REPEATABLE READ, READ ONLY` transaction per response (consistent across tables; writes
+rejected by Postgres) and always show current table state, never a stored idempotency response.
 | `GET /healthz` | `200 {replica_id, db: ok}` | `503` |
 
 ### Configuration
@@ -806,3 +809,4 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Phase 5: §7.3 items 5–10 (request identity; only decisive outcomes stored, transient ones release the claim; lost owner defers to new owner; verbatim storage via migration 002; token-compared takeover; replay after expiry) | The Phase 1 text did not say which outcomes become permanent or what a superseded owner returns; storing "retry" permanently would trap clients, and jsonb would break byte-identical replays |
 | 2026-11-27 | Phase 6: payment mock persists in its own `payments` database; outcome per ref is a deterministic function of the ref (or a forced test token); void is one atomic upsert; details added to A16 and the component diagram | Restarts must not lose payment state; a retry must never re-roll an outcome; charge/void races must never leave money taken |
 | 2026-11-27 | Phase 7: checkout saga and recovery worker implemented as in §4.2/§6.2/H2/H4. Changes: duplicates of a key whose order is still being recovered get `409 REQUEST_IN_PROGRESS` instead of a stored `202` (§7.3); the final `402 PAYMENT_FAILED` is stored when the order enters `VOIDING` (the outcome is decided there); migration 003 indexes `idempotency_keys(order_id)` | A client that never received an answer should get the real outcome on retry, not a frozen "unknown"; the worker stores responses by order id |
+| 2026-11-27 | Phase 8: read endpoints and preview contracts detailed (§10); reads use a read-only repeatable-read snapshot | A response combining reservation, order and shipments must not mix states from before and after a saga step; read-only makes accidental writes impossible |

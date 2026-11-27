@@ -2,9 +2,9 @@
 
 Aptos Intern Hiring 2027 coding assessment, problem P1.
 
-> **Status:** Phase 7 complete: allocation engine, idempotent reservations with zero oversell, expiry sweeper,
-> persistent payment mock, and the checkout saga with crash recovery on both replicas. Read endpoints and the
-> load/chaos harness come next. See `docs/DESIGN.md`.
+> **Status:** Phase 8 complete: allocation engine, idempotent reservations with zero oversell, expiry sweeper,
+> persistent payment mock, checkout saga with crash recovery on both replicas, and read endpoints. The
+> load/chaos harness comes next. See `docs/DESIGN.md`.
 
 ## Prerequisites
 
@@ -111,6 +111,37 @@ A replica can be killed at any point of a checkout: the other replica's recovery
 same key returns that final answer. Settings: `PAYMENT_TIMEOUT_SECONDS` (2), `SAGA_LEASE_SECONDS` (10),
 `UNKNOWN_DEADLINE_SECONDS` (60).
 
+## Read current state
+
+Reads always show the current database state (a replayed POST shows what was answered then).
+
+```bash
+curl -s localhost:8080/stock/A                 # per node and total quantities
+curl -s localhost:8080/reservations/<id>       # status, checkoutable, lines, per-node allocation, linked order
+curl -s localhost:8080/orders/<id>             # status, final, payment state, shipments, transition history
+curl -s -X POST localhost:8080/allocations/preview -H "Content-Type: application/json" \
+  -d '{"zone":"Z1","lines":[{"sku":"A","qty":1}],"strategy":"optimal"}'   # or "greedy"; holds nothing
+```
+
+Example `GET /stock/A` (S7 has 2 available units, but both are safety stock, so none is sellable online):
+```json
+{"sku":"A","totals":{"initial":13,"available":9,"reserved":0,"sold":4,"safety_stock":2,"sellable":7,"on_hand":9},
+ "nodes":[{"node_id":"S7","kind":"STORE","initial":3,"available":2,"reserved":0,"sold":1,"safety_stock":2,"sellable":0,"on_hand":2},
+          {"node_id":"W1","kind":"WAREHOUSE","initial":10,"available":7,"reserved":0,"sold":3,"safety_stock":0,"sellable":7,"on_hand":7}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `available` / `reserved` / `sold` | Not held or sold (includes safety stock) / held by active reservations / in confirmed shipments. Always sum to `initial` |
+| `sellable` | `max(0, available − safety_stock)`: what a new online reservation can take |
+| `on_hand` | `available + reserved`: physically present |
+| reservation `checkoutable` | `false` for anything but an unexpired `HELD` hold (a lapsed hold stays `HELD` for ≤ 1 s until swept) |
+| order `final` / `payment.state` | Whether the order is settled; `pending`, `unknown`, `charged`, `declined`, `voiding`, `voided` |
+| order `history` | Every status change and which replica/component made it (e.g. `app2/recovery`) |
+
+Errors: `404 SKU_NOT_FOUND / RESERVATION_NOT_FOUND / ORDER_NOT_FOUND`, `422` for a malformed id, `503` when the
+database is down. Card tokens and internal lease/ownership fields are never returned.
+
 ## Payment mock
 
 A stand-in for the card provider, used by checkout (Phase 7). Every operation is keyed by `payment_ref`.
@@ -173,7 +204,7 @@ cd app
 | A replica stays `unhealthy` | `curl localhost:8001/healthz` shows the reason: `db: unreachable` or `schema_behind_code` (run `docker compose up migrate`) |
 | `migrate` exits 1 with "modified after it was applied" | An applied migration file was edited. Revert it and put the change in a new numbered file |
 | A replica killed with `docker kill` does not come back | Expected: Docker treats `docker kill` as a manual stop. Run `docker compose start app1` |
-| After `up --build`, replicas stay unhealthy with `schema_behind_code` | Compose kept the old one-shot `migrate` container. Run `docker compose up -d` again (or `docker compose up -d --force-recreate migrate`) |
+| After `up --build`, replicas stay unhealthy with `schema_behind_code`, or new endpoints return 404 | Compose built new images but kept old containers. Rebuild in two steps: `docker compose build` then `docker compose up -d --wait` |
 | Containers flip to `unhealthy` while `/healthz` answers instantly | The host CPU is saturated (on the dev machine: OneDrive syncing a virtualenv inside the project). Keep virtualenvs out of synced folders |
 
 ## How to run the full system, known limits, next steps

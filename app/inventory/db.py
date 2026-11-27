@@ -81,3 +81,18 @@ async def run_tx(
                         attempt, type(exc).__name__, delay)
             await asyncio.sleep(delay)
     raise AssertionError("unreachable")  # the loop always returns or raises
+
+
+async def read_snapshot(pool: AsyncConnectionPool, fn: Callable[[AsyncConnection], Awaitable[T]]) -> T:
+    """Run read queries in one REPEATABLE READ, READ ONLY transaction.
+
+    - One snapshot for all queries: a response combining a reservation, its order and its shipments can never
+      mix states from before and after a concurrent saga step (those steps change several rows at once).
+    - READ ONLY: Postgres rejects any write, so a read endpoint cannot modify state even by mistake.
+    - A read-only transaction takes no row locks and cannot fail with a serialization error, so it never
+      blocks or disturbs the write paths.
+    """
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            return await fn(conn)

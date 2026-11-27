@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 
-from inventory import checkout_api, health, reservations_api
+from inventory import checkout_api, health, read_api, reservations_api
 from inventory.checkout import SagaContext
 from inventory.config import Settings, configure_logging
 from inventory.db import create_pool
@@ -94,4 +94,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(reservations_api.router)
     app.include_router(checkout_api.router)
+    app.include_router(read_api.router)
     return app

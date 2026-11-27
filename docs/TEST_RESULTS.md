@@ -262,7 +262,37 @@ The script was corrected to compare only application answers; the run was repeat
   was not applied; both replicas reported `schema_behind_code` and stayed unhealthy (the health gate worked). A
   second `up` applied it. Recorded for Phase 10 (IMPLEMENTATION_NOTES).
 
-### Not verified
+### Not verified (Phase 7)
 - A replica killed while *its own recovery worker* is mid-recovery is covered by the stale-worker and
   concurrent-worker tests (in-process) and by run A (app1 was running recovery when killed), not by a dedicated
   deterministic real-process test.
+
+## Phase 8 — Read endpoints (2026-11-27)
+
+### Automated tests — 250 passed (20 new, 3 extended)
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm tests pytest tests/integration/test_read_state.py tests/integration/test_read_api.py tests/integration/test_checkout_crash.py -q` | **23 passed** in 54.5 s |
+| `docker compose run --rm tests` (complete suite) | **250 passed** in 162.0 s |
+| Earlier run | 1 failed (`test_reservation_states_as_the_lifecycle_moves`): a test-ordering mistake — it waited for *all* HELD reservations of its zone to expire while also holding a 5-minute one. Reordered; not a product issue |
+
+| Suite | Tests | What they prove |
+|---|---|---|
+| `integration/test_read_state.py` (fresh DB, in-process; every state produced deterministically) | 7 | Every order status maps to a payment state; **a read snapshot cannot write** (`ReadOnlySqlTransaction`); stock quantities through hold → sale → expired hold `(initial, available, reserved, sold, safety, sellable, on_hand)` = (10,10,0,0,2,8,10) → (10,7,3,0,2,5,10) → (10,7,0,3,2,5,7) → unchanged after release; unknown SKU vs known SKU without stock; reservation states HELD (checkoutable) / HELD lapsed (not checkoutable) / EXPIRED / CHECKING_OUT (order PAYMENT_PENDING) / CONSUMED (order CONFIRMED) / RELEASED (order DECLINED) with multi-node allocation; order states PAYMENT_PENDING / PAID / PAYMENT_UNKNOWN / VOIDING and their settled states after recovery (FAILED / CONFIRMED / CONFIRMED / FAILED), history showing the recovery actor; **reads during 15 concurrent checkouts are never torn** (CONSUMED ⇒ CONFIRMED order; CONFIRMED ⇔ shipments) |
+| `integration/test_read_api.py` (HTTP, both replicas) | 13 | Stock through reserve / checkout / expiry with conservation and `sellable` on every read; SKU 404; reservation 404 / 422; **replayed POST shows the original HELD while GET shows EXPIRED**; two-node reservation and its CONFIRMED order; confirmed order with two shipments equals the checkout response and the provider ledger; order 404; **202 answer vs current state after recovery** (PAYMENT_FAILED, history VOIDING → FAILED by `*/recovery`, reservation RELEASED); declined order; **preview: W2 optimal vs W1+S7 greedy on the PDF example with no state change**; preview unfillable / unknown SKU / bad strategy; **80 reads change nothing and leak no card token, owner token, lease or attempts**; reads concurrent with 20 checkouts, 20 reservations and expiry always conserve stock; final orders and stock agree |
+| `integration/test_checkout_crash.py` (extended) | 3 | While a SIGKILLed checkout waits for recovery, `GET /orders` shows it in flight (`final: false`); afterwards it shows the final status and that recovery finished it |
+
+### Manual verifications on the running stack
+
+| # | Verification | Observed |
+|---|---|---|
+| 1 | Every endpoint via HTTP (checkout of 2 SKUs on 2 nodes, then GET order / reservation / stock, preview both strategies, unknown SKU / order, bad UUID) | 200 with the documented bodies; order history `app2/checkout` PENDING → PAID → CONFIRMED; reservation CONSUMED linked to the CONFIRMED order; 404 / 404 / 422 |
+| 2 | `GET /stock/DEMO-A` vs `SELECT … FROM stock` | Identical per node (S7: 3/2/0/1, safety 2 → sellable 0; W1: 10/7/0/3 → sellable 7) |
+| 3 | **No writes**: `pg_stat_user_tables` insert+update+delete counters of the 8 business tables before/after 300 GETs | 61,823 → 61,823 |
+| 4 | Postgres stopped / started | GET → 503 during the outage, 200 after, no restart of the replicas |
+
+### Issue found
+- `docker compose up --build -d --wait` built the new images but recreated no containers; the new routes 404'd
+  until a second `up`. Workaround used: `docker compose build` then `docker compose up -d --wait`. Recorded for
+  Phase 10.

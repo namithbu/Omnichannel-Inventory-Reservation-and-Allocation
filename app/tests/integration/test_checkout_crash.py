@@ -74,9 +74,17 @@ def test_process_killed_mid_saga_is_recovered_by_the_replicas(crashy, service_ur
         httpx.post(f"{url}/checkout", json=body, headers={"Idempotency-Key": key, "X-Fault": fault}, timeout=30)
     assert proc.wait(timeout=10) == -9                            # really SIGKILLed
 
+    # Within the 10 s lease the order is visibly in flight, and the reservation is still checking out.
+    [(order_id, status, *_)] = w.orders()
+    in_flight = httpx.get(f"{service_urls['lb']}/orders/{order_id}", timeout=30).json()
+    if status not in ("CONFIRMED", "PAYMENT_FAILED"):
+        assert in_flight["final"] is False and in_flight["status"] in ("PAYMENT_PENDING", "PAID")
+
     order = wait_for(w, {final})
     assert order[1] == final
     assert w.stock("A", "N1") == stock_after
+    current = httpx.get(f"{service_urls['lb']}/orders/{order[0]}", timeout=30).json()     # read model agrees
+    assert current["status"] == final and current["history"][-1]["by"].endswith("/recovery")
     retry = httpx.post(f"{service_urls['lb']}/checkout", json=body, headers={"Idempotency-Key": key}, timeout=30)
     assert retry.status_code == code and retry.headers["Idempotent-Replayed"] == "true"
     assert retry.json()["order_id"] == str(order[0])
