@@ -2,9 +2,9 @@
 
 Aptos Intern Hiring 2027 coding assessment, problem P1.
 
-> **Status:** Phase 6 complete: infrastructure, allocation engine, idempotent `POST /reservations` with
-> zero-oversell holds, the expiry sweeper on both replicas, and a persistent payment mock (charge / query /
-> void with tombstones). Checkout and saga recovery are not implemented yet. See `docs/DESIGN.md`.
+> **Status:** Phase 7 complete: allocation engine, idempotent reservations with zero oversell, expiry sweeper,
+> persistent payment mock, and the checkout saga with crash recovery on both replicas. Read endpoints and the
+> load/chaos harness come next. See `docs/DESIGN.md`.
 
 ## Prerequisites
 
@@ -86,6 +86,31 @@ Reservation settings (set in `.env`): `RESERVATION_TTL_SECONDS`, `SWEEP_INTERVAL
 defaults: a claim protects an unfinished request for 30 s (`IDEMPOTENCY_LEASE_SECONDS`), and a duplicate waits
 up to 10 s for it (`IDEMPOTENCY_WAIT_SECONDS`).
 
+## Check out
+
+```bash
+# check out an existing reservation
+curl -s -X POST localhost:8080/checkout -H "Content-Type: application/json" -H "Idempotency-Key: pay-cart-42" \
+  -d '{"reservation_id":"<id from POST /reservations>","card_token":"tok_ok"}'
+# or reserve and check out in one request
+curl -s -X POST localhost:8080/checkout -H "Content-Type: application/json" -H "Idempotency-Key: pay-cart-43" \
+  -d '{"zone":"Z1","lines":[{"sku":"A","qty":1}],"card_token":"tok_ok"}'
+```
+
+| Response | Meaning |
+|---|---|
+| `201 CONFIRMED` | Paid and allocated: `order_id`, `amount_minor`, `shipments` per node |
+| `202 PAYMENT_UNKNOWN` | The payment provider did not answer in time. Stock stays held; a recovery worker (in every replica) asks the provider and confirms or fails the order within seconds. A retry with the same key replays this 202 |
+| `402 PAYMENT_DECLINED` / `PAYMENT_FAILED` | No order; stock released. `FAILED`: the charge could not be confirmed and was voided |
+| `404 RESERVATION_NOT_FOUND`, `409 RESERVATION_NOT_ACTIVE` | Unknown reservation; or expired / already checked out / released |
+| `409 OUT_OF_STOCK`, `STOCK_CONTENDED` | Inline mode only, as for reservations |
+| `409 REQUEST_IN_PROGRESS` | The same key is still being processed or recovered; retry with the same key |
+
+A replica can be killed at any point of a checkout: the other replica's recovery worker finishes the order
+(confirms it if the card was charged, otherwise voids and releases the stock), and the client's retry with the
+same key returns that final answer. Settings: `PAYMENT_TIMEOUT_SECONDS` (2), `SAGA_LEASE_SECONDS` (10),
+`UNKNOWN_DEADLINE_SECONDS` (60).
+
 ## Payment mock
 
 A stand-in for the card provider, used by checkout (Phase 7). Every operation is keyed by `payment_ref`.
@@ -148,6 +173,7 @@ cd app
 | A replica stays `unhealthy` | `curl localhost:8001/healthz` shows the reason: `db: unreachable` or `schema_behind_code` (run `docker compose up migrate`) |
 | `migrate` exits 1 with "modified after it was applied" | An applied migration file was edited. Revert it and put the change in a new numbered file |
 | A replica killed with `docker kill` does not come back | Expected: Docker treats `docker kill` as a manual stop. Run `docker compose start app1` |
+| After `up --build`, replicas stay unhealthy with `schema_behind_code` | Compose kept the old one-shot `migrate` container. Run `docker compose up -d` again (or `docker compose up -d --force-recreate migrate`) |
 | Containers flip to `unhealthy` while `/healthz` answers instantly | The host CPU is saturated (on the dev machine: OneDrive syncing a virtualenv inside the project). Keep virtualenvs out of synced folders |
 
 ## How to run the full system, known limits, next steps

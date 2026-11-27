@@ -146,6 +146,31 @@ async def complete_in_tx(conn: AsyncConnection, claim: Claim, status_code: int, 
         raise LostOwnership(claim.key)
 
 
+async def link_order(conn: AsyncConnection, claim: Claim, order_id: uuid.UUID) -> None:
+    """Link the key to the order it started, in the order's creating transaction. From then on the key can
+    never be taken over: the order's saga (handler or recovery worker) owns its completion."""
+    cur = await conn.execute(
+        """
+        UPDATE idempotency_keys SET order_id = %s
+         WHERE endpoint = %s AND idem_key = %s AND owner_token = %s AND status = 'IN_PROGRESS'
+        """,
+        (order_id, claim.endpoint, claim.key, claim.owner_token))
+    if cur.rowcount != 1:
+        raise LostOwnership(claim.key)
+
+
+async def complete_for_order(conn: AsyncConnection, order_id: uuid.UUID, status_code: int, body: str) -> bool:
+    """Used by the recovery worker, which finishes orders whose request handler died. Stores the final
+    response only if no response was ever stored (the first answer a client received stays permanent)."""
+    cur = await conn.execute(
+        """
+        UPDATE idempotency_keys SET status = 'DONE', response_code = %s, response_body = %s
+         WHERE order_id = %s AND status = 'IN_PROGRESS'
+        """,
+        (status_code, body, order_id))
+    return cur.rowcount == 1
+
+
 async def complete(pool: AsyncConnectionPool, claim: Claim, status_code: int, body: str) -> None:
     """Store the response of an outcome that had no side effect (its own single-statement transaction)."""
     async with pool.connection() as conn:

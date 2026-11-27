@@ -267,3 +267,58 @@ CHECK constraints make incoherent money states unstorable: `CHARGED` ⇒ capture
 - A charge response is a snapshot: the saga must resolve "unknown" with `GET /charges/{ref}`, and must treat a
   `503` from the mock like a timeout.
 - `404 NOT_FOUND` after a timeout is not "not charged"; the saga must void (tombstone) before releasing stock.
+
+## Phase 7 — Checkout saga and crash recovery (2026-11-27)
+
+### What was built
+- `inventory/payments.py`: async client for the mock; maps HTTP to `ChargeResult` (CHARGED / DECLINED /
+  UNKNOWN), `QueryResult` (CHARGED / DECLINED / VOIDED / NOT_FOUND / UNREACHABLE), `VoidResult`. A timeout,
+  connection error, 5xx, 504 or an unexpected status on **charge** is always UNKNOWN.
+- `inventory/checkout.py`: the saga steps (`start_checkout`, `mark_paid`, `confirm`, `decline`, `mark_unknown`,
+  `mark_unknown_after_crash`, `begin_voiding`, `finish_void`) and the handler flow `process_checkout`.
+- `inventory/saga_worker.py`: `claim_due` (lease + `SKIP LOCKED`), `recover` (one order), `recover_once`,
+  `run_saga_worker` (loop in every replica).
+- `inventory/checkout_api.py`: `POST /checkout` (existing reservation or inline zone+lines).
+- `inventory/idempotency.py`: `link_order` (owner-guarded) and `complete_for_order` (worker; only if no answer
+  stored yet). No change to existing behaviour.
+- Migration `003_idempotency_order_index.sql`; `httpx` moved to runtime requirements; settings `PAYMENT_URL`,
+  `PAYMENT_TIMEOUT_SECONDS`, `SAGA_LEASE_SECONDS`, `UNKNOWN_DEADLINE_SECONDS`, `SAGA_INTERVAL_SECONDS`,
+  `SAGA_BATCH_SIZE`, `FAULT_INJECTION` (test-only).
+
+### Lifecycle (DESIGN §6.2) and who moves what
+
+| Step | Transaction | Actor |
+|---|---|---|
+| reservation `HELD → CHECKING_OUT` (only if `expires_at > now()`) + order `PAYMENT_PENDING` (payment_ref = order_id, lease 10 s) + key linked to order | one | handler (inline: inside the reservation's own transaction) |
+| charge | none (HTTP, 2 s timeout) | handler only — the worker never charges |
+| CHARGED → `PAID`; then `PAID → CONFIRMED` + reservation `CONSUMED` + reserved→sold + shipments + response | two | handler, or worker after a crash |
+| DECLINED → `PAYMENT_DECLINED` + reservation `RELEASED` + stock released + response | one | handler, or worker (query said DECLINED) |
+| unknown → `PAYMENT_UNKNOWN` (lease handed to the worker) + 202 | one | handler |
+| `PAYMENT_PENDING` with expired lease → `PAYMENT_UNKNOWN` | one | worker (handler died; charge may or may not have been sent) |
+| query NOT_FOUND / VOIDED, or unreachable past 60 s → `VOIDING` + stock released + 402 stored | one | worker |
+| void acknowledged → `PAYMENT_FAILED` | one | worker |
+
+Every step locks the order row and checks its status first (`_transition`), then touches the reservation, then
+stock rows in `(sku, node_id)` order — the global lock order. A step whose expected status no longer holds raises
+`Superseded` and changes nothing.
+
+### Decisions and alternatives
+
+| Decision | Alternatives considered | Why |
+|---|---|---|
+| **Orchestrated saga with persisted state on the order row + leases + one recovery worker per replica** | Choreography over a message broker; a separate workflow engine (Temporal); outbox + consumer | All state already lives in one Postgres; a broker or engine adds infrastructure and a second source of truth. `SKIP LOCKED` + leases give exactly-one-active-owner per order without a leader |
+| **The worker never sends a charge; it only queries, voids and confirms** | Worker re-sends the charge (provider deduplicates) | Keeps recovery one-directional and the money flow auditable: only a live request can take money. A handler that died before charging leads to a safe failure (void + release), not a surprise charge minutes later |
+| **NOT_FOUND → void first, then fail** | Treat NOT_FOUND as "not charged" | The charge may still be in flight. The tombstone makes a late charge a no-op (tested: a delayed charge after the void is refused) |
+| **Stock released at `VOIDING`, before the void is acknowledged** | Hold stock until the void succeeds | A provider outage would otherwise lock flash-sale stock indefinitely (the original complaint). If a charge did land, the void refunds it; money is eventually exact |
+| **PAID as its own step before CONFIRMED** | Record payment and confirm in one transaction | Makes "charged but allocation not done" an explicit, recoverable state (the problem's crash example) and keeps the confirm step pure roll-forward |
+| **First response a client received is permanent (incl. 202); worker stores the final answer only if none was stored** | Worker overwrites with the final outcome | "A replay returns the original result" — the DoD compares replays with original responses. Current state is for the read endpoint (Phase 8) |
+| **Duplicate of a key whose order is still active → `409 REQUEST_IN_PROGRESS`, nothing stored** | Store a 202 (Phase 1 plan) | A client that never received any answer would otherwise be stuck with "unknown" forever |
+| **Fault injection via `X-Fault`, only when `FAULT_INJECTION=1`** | Kill containers from tests; mock-only crash tests | Lets tests SIGKILL a real process at an exact saga step; the header is ignored in every compose service |
+
+### Known issue found (not fixed in this phase)
+- **`docker compose up --build` did not recreate the exited `migrate` container after its image changed**, so
+  migration 003 was not applied on the first `up` (Compose kept the old one-shot container). The Phase 2 health
+  gate caught it: both replicas reported `schema_behind_code` and stayed unhealthy; a second `up` recreated
+  `migrate` and applied 003. A fresh clone is unaffected (no old container). Hardening (Phase 10) should make
+  this deterministic, e.g. `docker compose up --build --force-recreate migrate` in the run instructions or a
+  migration step that does not rely on container recreation.

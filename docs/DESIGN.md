@@ -464,8 +464,10 @@ snapshot (up to 5 attempts). If the fresh snapshot shows the cart cannot be fill
    - `IN_PROGRESS` → poll every 50 ms for up to 10 s.
    - If the claim has expired and **no order is linked**, nothing was committed, so the duplicate takes over
      the claim (CAS on `locked_until`) and runs the request itself.
-   - If an order is linked and the wait times out, the duplicate CASes the key to `DONE` with
-     `202 {order_id, status}`. By rule A9, that becomes the permanent response.
+   - If an order is linked and the wait times out, the duplicate gets `409 REQUEST_IN_PROGRESS`
+     (Retry-After: 1) and nothing is stored. *(Changed in Phase 7: the original plan stored a `202` here,
+     which would freeze "unknown" as the answer for a client that never received any answer; now the
+     recovery worker stores the real outcome and a retry replays it.)*
 4. **Saga worker:** when it finishes an order whose handler died, it stores the final response for the
    linked key, if the key is still `IN_PROGRESS`.
 
@@ -698,7 +700,7 @@ Replays carry `Idempotent-Replayed: true`. Amounts are in integer minor units.
 | Method & path | Success | Errors |
 |---|---|---|
 | `POST /reservations` `{zone, lines:[{sku,qty}]}` (1–50 lines, qty 1–1000, duplicate SKUs merged) | `201 {reservation_id, status, zone, expires_at, lines, allocation:{shipments, shipment_count, total_km, quality, min_shipments_lower_bound}}` | `409 OUT_OF_STOCK {shortfalls}`, `409 STOCK_CONTENDED` (Retry-After), `422 VALIDATION_ERROR / UNKNOWN_SKU / UNKNOWN_ZONE`, `503` |
-| `POST /checkout` `{reservation_id}` or `{zone, lines}`, plus `card_token` | `201 CONFIRMED {order_id, shipments}` | `402 PAYMENT_DECLINED`, `202 PAYMENT_UNKNOWN {order_id}`, `409 OUT_OF_STOCK`, `409 RESERVATION_NOT_ACTIVE`, `409 REQUEST_IN_PROGRESS` (with `Retry-After`), `422` |
+| `POST /checkout` `{reservation_id}` or `{zone, lines}`, plus `card_token` | `201 CONFIRMED {order_id, status, reservation_id, payment_ref, amount_minor, shipments}`; `202 PAYMENT_UNKNOWN` (stock held; recovery resolves) | `402 PAYMENT_DECLINED`, `402 PAYMENT_FAILED` (stored by recovery), `404 RESERVATION_NOT_FOUND`, `409 RESERVATION_NOT_ACTIVE {reservation_status, expired}`, `409 OUT_OF_STOCK`, `409 STOCK_CONTENDED`, `409 REQUEST_IN_PROGRESS` (Retry-After), `400`/`422`, `503` |
 | `GET /orders/{id}` | `200 {status, shipments, events}` | `404` |
 | `GET /reservations/{id}` | `200` | `404` |
 | `GET /stock/{sku}` | `200` per-node `available/reserved/sold/safety` | `404` |
@@ -712,6 +714,8 @@ Replays carry `Idempotent-Replayed: true`. Amounts are in integer minor units.
 | `PAYMENT_TIMEOUT_SECONDS` | 2 | client timeout for a charge |
 | `SAGA_LEASE_SECONDS` | 10 | ownership of an order in progress |
 | `UNKNOWN_DEADLINE_SECONDS` | 60 | when unknown payments are voided |
+| `PAYMENT_URL` / `SAGA_INTERVAL_SECONDS` / `SAGA_BATCH_SIZE` | `http://payment-mock:8000` / 1 / 20 | provider address; recovery worker cadence and batch |
+| `FAULT_INJECTION` | off | test-only: honour `X-Fault: after_order_created / after_charge / after_paid` by SIGKILLing the process at that step. Never set in compose |
 | `SWEEP_INTERVAL_SECONDS` / batch | 1 / 100 | expiry sweeper |
 | `IDEMPOTENCY_WAIT_SECONDS` | 10 | how long a duplicate waits |
 | `IDEMPOTENCY_LEASE_SECONDS` | 30 | how long a claim protects an unfinished request before a retry may take it over |
@@ -801,3 +805,4 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Phase 4: assumption A18 (zone eligibility; unknown SKU/zone are 422); reservation API contract detailed (§10) | Implementation needed an explicit answer; no design decision changed |
 | 2026-11-27 | Phase 5: §7.3 items 5–10 (request identity; only decisive outcomes stored, transient ones release the claim; lost owner defers to new owner; verbatim storage via migration 002; token-compared takeover; replay after expiry) | The Phase 1 text did not say which outcomes become permanent or what a superseded owner returns; storing "retry" permanently would trap clients, and jsonb would break byte-identical replays |
 | 2026-11-27 | Phase 6: payment mock persists in its own `payments` database; outcome per ref is a deterministic function of the ref (or a forced test token); void is one atomic upsert; details added to A16 and the component diagram | Restarts must not lose payment state; a retry must never re-roll an outcome; charge/void races must never leave money taken |
+| 2026-11-27 | Phase 7: checkout saga and recovery worker implemented as in §4.2/§6.2/H2/H4. Changes: duplicates of a key whose order is still being recovered get `409 REQUEST_IN_PROGRESS` instead of a stored `202` (§7.3); the final `402 PAYMENT_FAILED` is stored when the order enters `VOIDING` (the outcome is decided there); migration 003 indexes `idempotency_keys(order_id)` | A client that never received an answer should get the real outcome on retry, not a frozen "unknown"; the worker stores responses by order id |

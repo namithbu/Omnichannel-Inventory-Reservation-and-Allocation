@@ -10,7 +10,7 @@ Every entry below was actually executed. Raw outputs of harness runs are stored 
 | 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | _Phase 9_ | _not run_ |
 | Safety stock / allocation validity | No node below safety stock; no allocation without stock | _Phase 9_ | _not run_ (DB constraints tested, see below) |
 | 500 idempotency replays | Identical responses, no new orders | Harness: _Phase 9_ | Reservations: byte-identical replays and one effect per key verified (Phase 5, incl. 200 keys retried after `kill -9`). Checkout and the 500-key harness run: _Phases 7, 9_ |
-| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | _Phase 9_ | _not run_ |
+| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | Harness: _Phase 9_ | Phase 7 chaos run A: app1 killed mid-burst → all orders settled in 22 s, reserved 0, invariants and money hold. Harness run: _Phase 9_ |
 | Allocation vs greedy | Split-shipment rate strictly below greedy | `python -m benchmarks.allocator_bench` (pure function); harness via API in Phase 9 | Pure function: strictly below on every multi-line scenario except flash-sale 5/8 lines, where both are 100% but shipments per order drop 4.78 → 2.51 and 7.33 → 3.23 (see Phase 3). API run: _Phase 9_ |
 
 ## Phase 2 — Infrastructure (2026-11-27)
@@ -223,4 +223,46 @@ database:
 | 4 | App replica → mock connectivity (Phase 7 path) | `app1` reached `http://payment-mock:8000/healthz` → `{"status":"ok"}` |
 
 ### Outstanding
-- The saga that uses the mock (charge → unknown → query/void): Phase 7.
+- The saga that uses the mock (charge → unknown → query/void): done in Phase 7.
+
+## Phase 7 — Checkout saga and crash recovery (2026-11-27)
+
+### Automated tests — 230 passed (40 new)
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm --build tests pytest tests/integration/test_checkout_saga.py tests/unit/test_checkout_request.py -q -x` | **30 passed** in 29.2 s |
+| `docker compose run --rm --build tests pytest tests/integration/test_checkout_api.py tests/integration/test_checkout_crash.py -q` | **10 passed** in 44.7 s |
+| `docker compose run --rm tests` (complete suite) | **230 passed** in 137.9 s |
+
+| Suite | Tests | What they prove |
+|---|---|---|
+| `unit/test_checkout_request.py` | 12 | Both request modes; 9 invalid shapes rejected; request identity ignores line order, depends on card and target |
+| `integration/test_checkout_saga.py` (fresh DB per test, **real payment mock**, in-process) | 18 | **Success**: CONFIRMED, stock 10→8/0/2, reservation CONSUMED, provider CHARGED 3000, events PENDING→PAID→CONFIRMED, key DONE 201. **Decline**: stock back to prior level, reservation RELEASED, no shipments. Unknown / expired / already-consumed reservations refused without an order or charge. Same-key replay = same order. Inline success / out-of-stock / unknown SKU. **Charge succeeded, response lost** → 202, stock held → recovery CONFIRMED, key keeps 202. **Charge lost before processing** → 202 → recovery VOIDING (stock released) → tombstone → PAYMENT_FAILED; a late charge is refused. **Provider down**: stock held before the deadline, released after it (VOIDING), void pending until the provider returns → FAILED. **Handler died** before charge / after charge (CHARGED) / after charge (DECLINED) / after PAID → recovery reaches FAILED / CONFIRMED / DECLINED / CONFIRMED, stores the final answer, the client's retry replays it. **4 concurrent recovery workers** over 15 crashed orders: each order reaches its end state exactly once, no duplicate shipments. **Stale worker** (lease lost, another worker finished) → `superseded`, no second CONFIRMED. **Recovery racing a slow handler**: recovery voids first, the handler's late charge moves no money, the handler returns the stored 402. 20 keys on one reservation → 1 order; 20 copies of one key → 1 order, 1 answer. **Expiry racing checkout** (20 reservations at their TTL): each reservation either has an order or none, never both |
+| `integration/test_checkout_api.py` (HTTP, both replicas) | 7 | Checkout on app1, byte-identical replay on app2; missing key 400 / both modes 422; **same key ×30 across replicas → 1 order**; **30 keys on one reservation across replicas → 1 × 201, 29 × 409 RESERVATION_NOT_ACTIVE**; **PDF last-unit race: 40 inline checkouts for 1 unit across replicas → 1 × 201, 39 × 409 OUT_OF_STOCK, sold = 1**; unknown payment resolved by a replica's worker (replay = original 202); lost charge failed by a replica's worker, stock returned |
+| `integration/test_checkout_crash.py` (**real SIGKILL**) | 3 | A third app process with `FAULT_INJECTION=1` SIGKILLs itself (exit −9) at `after_order_created` / `after_charge` / `after_paid`; app1/app2 recover the order (FAILED / CONFIRMED / CONFIRMED); the client's retry through nginx returns the stored answer with the same `order_id`; no second order |
+
+Every saga and API test ends with `assert_invariants()` (conservation, safety floor, reserved = active lines,
+**sold = shipped units**) and `assert_money_consistent()` (CONFIRMED ⇔ provider holds exactly the order amount;
+declined/failed orders hold no money).
+
+### Manual chaos runs on the live stack (300 inline checkouts via nginx, random-outcome card, 2 units each)
+
+| Run | Chaos | First responses | Settled | Result |
+|---|---|---|---|---|
+| A | `kill -9` app1 at 1 s, `restart payment-mock` at ~2.5 s | 201: 165, 402: 33, 202: 69, 409: 14, **502: 19** (app1 died mid-request) | all orders settled 22 s after start; 0 active | CONFIRMED 173 / DECLINED 36 / FAILED 64; stock 360 = 14 available + 346 sold (= 2 × 173), reserved 0; invariants and money consistent; **275 first answers replayed, 0 differ** |
+| B | `restart postgres` at 1 s | 201: 176, 402: 39, 202: 15, 409: 67, **503: 3** | 14 s | CONFIRMED 179 / DECLINED 40 / FAILED 12; stock 358 sold (= 2 × 179), reserved 0; invariants and money consistent; **297 replayed, 0 differ** |
+
+(A first version of run A's script counted the 19 nginx 502s as "answers" and reported 19 mismatches; those
+clients never received an application answer, and their retries correctly returned the final stored outcome.
+The script was corrected to compare only application answers; the run was repeated from scratch.)
+
+### Issue found
+- First `docker compose up --build` of this phase did not recreate the exited `migrate` container, so migration 003
+  was not applied; both replicas reported `schema_behind_code` and stayed unhealthy (the health gate worked). A
+  second `up` applied it. Recorded for Phase 10 (IMPLEMENTATION_NOTES).
+
+### Not verified
+- A replica killed while *its own recovery worker* is mid-recovery is covered by the stale-worker and
+  concurrent-worker tests (in-process) and by run A (app1 was running recovery when killed), not by a dedicated
+  deterministic real-process test.

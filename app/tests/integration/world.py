@@ -57,8 +57,15 @@ class World:
 
     def cleanup(self) -> None:
         like = self.prefix + "%"
+        orders = "SELECT order_id FROM orders o JOIN reservations r USING (reservation_id) WHERE r.zone_id = %s"
         with psycopg.connect(self.url, autocommit=True) as conn, conn.transaction():
             conn.execute("DELETE FROM idempotency_keys WHERE idem_key LIKE %s", (like,))
+            conn.execute(f"DELETE FROM idempotency_keys WHERE order_id IN ({orders})", (self.zone,))
+            conn.execute(f"DELETE FROM shipment_lines WHERE shipment_id IN (SELECT shipment_id FROM shipments "
+                         f"WHERE order_id IN ({orders}))", (self.zone,))
+            conn.execute(f"DELETE FROM shipments WHERE order_id IN ({orders})", (self.zone,))
+            conn.execute(f"DELETE FROM order_events WHERE order_id IN ({orders})", (self.zone,))
+            conn.execute(f"DELETE FROM orders WHERE order_id IN ({orders})", (self.zone,))
             conn.execute("DELETE FROM reservation_lines WHERE sku LIKE %s", (like,))
             conn.execute("DELETE FROM reservations WHERE zone_id = %s", (self.zone,))
             conn.execute("DELETE FROM stock WHERE sku LIKE %s", (like,))
@@ -144,3 +151,57 @@ class World:
                 """,
                 (self.prefix + "%",)).fetchall()
         assert not bad, f"invariant violations: {bad}"
+        # I5: sold units are exactly the units in shipments (nothing allocated without stock, nothing lost).
+        with psycopg.connect(self.url) as conn:
+            bad_sold = conn.execute(
+                """
+                SELECT s.sku, s.node_id, s.sold, COALESCE(x.shipped, 0)
+                  FROM stock s
+                  LEFT JOIN (SELECT sl.sku, sh.node_id, SUM(sl.qty) AS shipped
+                               FROM shipment_lines sl JOIN shipments sh USING (shipment_id)
+                              GROUP BY sl.sku, sh.node_id) x USING (sku, node_id)
+                 WHERE s.sku LIKE %s AND s.sold <> COALESCE(x.shipped, 0)
+                """, (self.prefix + "%",)).fetchall()
+        assert not bad_sold, f"sold != shipped: {bad_sold}"
+
+    # --- orders and money --------------------------------------------------------------------------------------
+    def orders(self) -> list[tuple]:
+        """(order_id, status, amount_minor, payment_ref, reservation_id) for this world's orders."""
+        with psycopg.connect(self.url) as conn:
+            return conn.execute(
+                "SELECT o.order_id, o.status, o.amount_minor, o.payment_ref, o.reservation_id FROM orders o "
+                "JOIN reservations r USING (reservation_id) WHERE r.zone_id = %s ORDER BY o.created_at",
+                (self.zone,)).fetchall()
+
+    def order_events(self, order_id) -> list[tuple[str | None, str]]:
+        with psycopg.connect(self.url) as conn:
+            return conn.execute("SELECT from_status, to_status FROM order_events WHERE order_id = %s "
+                                "ORDER BY event_id", (order_id,)).fetchall()
+
+    def reservation_status(self, reservation_id) -> str:
+        with psycopg.connect(self.url) as conn:
+            return conn.execute("SELECT status FROM reservations WHERE reservation_id = %s",
+                                (reservation_id,)).fetchone()[0]
+
+    def expire_order_leases(self) -> int:
+        """Time travel: make every active order of this world look abandoned by its owner."""
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            return conn.execute(
+                "UPDATE orders SET lease_until = now() - interval '1 second' WHERE reservation_id IN "
+                "(SELECT reservation_id FROM reservations WHERE zone_id = %s) "
+                "AND status IN ('PAYMENT_PENDING','PAYMENT_UNKNOWN','PAID','VOIDING')", (self.zone,)).rowcount
+
+    def assert_money_consistent(self, payments_url: str) -> None:
+        """Settled orders and the provider agree: money is held exactly for CONFIRMED orders; declined/failed
+        orders hold none. In-flight orders (pending, unknown, paid, voiding) are not judged."""
+        with psycopg.connect(payments_url) as conn:
+            pay = {ref: (status, amount, captured, refunded) for ref, status, amount, captured, refunded in conn.execute(
+                "SELECT payment_ref, status, amount_minor, captured, refunded FROM payments WHERE payment_ref = ANY(%s)",
+                ([o[3] for o in self.orders()],)).fetchall()}
+        for order_id, status, amount, ref, _ in self.orders():
+            p = pay.get(ref)
+            held = p is not None and p[0] == "CHARGED"
+            if status == "CONFIRMED":
+                assert held and p[1] == amount, f"CONFIRMED order {order_id} without a matching charge: {p}"
+            elif status in ("PAYMENT_DECLINED", "PAYMENT_FAILED"):
+                assert not held, f"{status} order {order_id} but the provider holds money: {p}"

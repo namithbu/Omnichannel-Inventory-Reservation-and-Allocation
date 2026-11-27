@@ -17,6 +17,10 @@ x-app-env: &app-env
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
   RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-300}
   SWEEP_INTERVAL_SECONDS: ${SWEEP_INTERVAL_SECONDS:-1}
+  PAYMENT_URL: http://payment-mock:8000
+  PAYMENT_TIMEOUT_SECONDS: ${PAYMENT_TIMEOUT_SECONDS:-2}
+  SAGA_LEASE_SECONDS: ${SAGA_LEASE_SECONDS:-10}
+  UNKNOWN_DEADLINE_SECONDS: ${UNKNOWN_DEADLINE_SECONDS:-60}
 
 # app1, app2 and migrate build the same Dockerfile target. They deliberately do NOT share one `image:` tag:
 # parallel builds exporting the same tag collide. Each gets compose's default name; BuildKit's layer cache

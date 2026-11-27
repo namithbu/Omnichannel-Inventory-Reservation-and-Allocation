@@ -18,10 +18,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 
-from inventory import health, reservations_api
+from inventory import checkout_api, health, reservations_api
+from inventory.checkout import SagaContext
 from inventory.config import Settings, configure_logging
 from inventory.db import create_pool
 from inventory.migrate import latest_version
+from inventory.payments import PaymentClient
+from inventory.saga_worker import run_saga_worker
 from inventory.sweeper import run_sweeper
 
 log = logging.getLogger(__name__)
@@ -38,19 +41,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # until it connects, so traffic is only routed here once the replica is actually usable.
         await pool.open(wait=False)
         app.state.pool = pool
-        # Every replica sweeps; SKIP LOCKED keeps them from colliding (DESIGN §7.6).
-        sweeper = asyncio.create_task(
-            run_sweeper(pool, interval_s=settings.sweep_interval_s, batch_size=settings.sweep_batch_size),
-            name="expiry-sweeper")
-        log.info("replica %s started (expected schema %s, pool %d-%d, reservation TTL %ds)",
+        payments = PaymentClient(settings.payment_url, settings.payment_timeout_s)
+        app.state.payments = payments
+        # Every replica sweeps and recovers; SKIP LOCKED and leases keep them from colliding (DESIGN §7.6).
+        background = [
+            asyncio.create_task(run_sweeper(pool, interval_s=settings.sweep_interval_s,
+                                            batch_size=settings.sweep_batch_size), name="expiry-sweeper"),
+            asyncio.create_task(run_saga_worker(SagaContext(pool, settings, payments,
+                                                            f"{settings.replica_id}/recovery")), name="saga-worker"),
+        ]
+        log.info("replica %s started (expected schema %s, pool %d-%d, reservation TTL %ds, payments at %s%s)",
                  settings.replica_id, app.state.expected_schema, settings.db_pool_min, settings.db_pool_max,
-                 settings.reservation_ttl_s)
+                 settings.reservation_ttl_s, settings.payment_url,
+                 ", FAULT INJECTION ENABLED" if settings.fault_injection else "")
         try:
             yield
         finally:
-            sweeper.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sweeper
+            for task in background:
+                task.cancel()
+            for task in background:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await payments.aclose()
             await pool.close()
             log.info("replica %s stopped", settings.replica_id)
 
@@ -81,4 +93,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(reservations_api.router)
+    app.include_router(checkout_api.router)
     return app

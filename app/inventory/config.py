@@ -64,6 +64,14 @@ class Settings:
     # Idempotency (DESIGN §7.3)
     idempotency_lease_s: int = 30
     idempotency_wait_s: float = 10.0
+    # Checkout saga (DESIGN §4.2, §6.2, H2, H4)
+    payment_url: str = "http://payment-mock:8000"
+    payment_timeout_s: float = 2.0
+    saga_lease_s: int = 10
+    unknown_deadline_s: int = 60
+    saga_interval_s: float = 1.0
+    saga_batch_size: int = 20
+    fault_injection: bool = False      # test-only: honours the X-Fault header (never enabled in compose)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -97,6 +105,13 @@ class Settings:
             alloc_budget=_int(env, "ALLOC_BUDGET", default=100_000, minimum=1),
             idempotency_lease_s=_int(env, "IDEMPOTENCY_LEASE_SECONDS", default=30, minimum=1),
             idempotency_wait_s=_float(env, "IDEMPOTENCY_WAIT_SECONDS", default=10.0, minimum=0.0),
+            payment_url=env.get("PAYMENT_URL") or "http://payment-mock:8000",
+            payment_timeout_s=_float(env, "PAYMENT_TIMEOUT_SECONDS", default=2.0, minimum=0.1),
+            saga_lease_s=_int(env, "SAGA_LEASE_SECONDS", default=10, minimum=1),
+            unknown_deadline_s=_int(env, "UNKNOWN_DEADLINE_SECONDS", default=60, minimum=0),
+            saga_interval_s=_float(env, "SAGA_INTERVAL_SECONDS", default=1.0, minimum=0.05),
+            saga_batch_size=_int(env, "SAGA_BATCH_SIZE", default=20, minimum=1),
+            fault_injection=env.get("FAULT_INJECTION", "").lower() in ("1", "true", "yes"),
         )
 
 
