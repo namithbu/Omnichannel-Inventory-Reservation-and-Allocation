@@ -2,8 +2,8 @@
 
 Aptos Intern Hiring 2027 coding assessment, problem P1.
 
-> **Status:** Phase 4 complete: infrastructure, allocation engine, `POST /reservations` with zero-oversell
-> holds, and the expiry sweeper on both replicas. Idempotency keys, checkout and recovery are not
+> **Status:** Phase 5 complete: infrastructure, allocation engine, idempotent `POST /reservations` with
+> zero-oversell holds, and the expiry sweeper on both replicas. Checkout, payments and recovery are not
 > implemented yet. See `docs/DESIGN.md` for the agreed design.
 
 ## Prerequisites
@@ -62,19 +62,29 @@ PowerShell equivalent of the last check:
 The database starts empty (the harness seeds it in a later phase). With some stock seeded:
 ```bash
 curl -s -X POST http://localhost:8080/reservations -H "Content-Type: application/json" \
+  -H "Idempotency-Key: cart-42-attempt-1" \
   -d '{"zone":"Z1","lines":[{"sku":"A","qty":1},{"sku":"B","qty":2}]}'
 ```
+
+Every write needs an `Idempotency-Key` (1–255 printable ASCII characters). Sending the same request again
+with the same key — even to the other replica — returns the original response byte for byte, with
+`Idempotent-Replayed: true`, and never reserves twice. Line order, field order and splitting one SKU over
+several lines do not make it a different request.
 
 | Response | Meaning |
 |---|---|
 | `201` | Held for `RESERVATION_TTL_SECONDS` (default 300). Body: `reservation_id`, `expires_at`, and `allocation` (shipments per node, `total_km`, `quality`: `optimal` / `min_shipments` / `heuristic`) |
-| `409 OUT_OF_STOCK` | Not enough sellable stock (safety stock excluded); `shortfalls` lists missing units per SKU |
-| `409 STOCK_CONTENDED` | Stock exists but every attempt lost a race; retry (`Retry-After: 1`) |
-| `422` | `VALIDATION_ERROR`, `UNKNOWN_SKU` or `UNKNOWN_ZONE` |
-| `503` | Database unavailable |
+| `409 OUT_OF_STOCK` | Not enough sellable stock (safety stock excluded); `shortfalls` lists missing units per SKU. Stored: a replay returns it again |
+| `409 STOCK_CONTENDED` | Stock exists but every attempt lost a race; retry, **with the same key** (`Retry-After: 1`) |
+| `409 REQUEST_IN_PROGRESS` | The same key is still being processed (possibly on the other replica); retry with the same key |
+| `400` | `IDEMPOTENCY_KEY_REQUIRED` or `INVALID_IDEMPOTENCY_KEY` |
+| `422` | `VALIDATION_ERROR`, `UNKNOWN_SKU`, `UNKNOWN_ZONE`, or `IDEMPOTENCY_KEY_REUSED` (key first used with a different request) |
+| `503` | Database unavailable; retry with the same key |
 
 Expired holds are released automatically by a sweeper running in every replica (no API call needed).
-Reservation settings (set in `.env`): `RESERVATION_TTL_SECONDS`, `SWEEP_INTERVAL_SECONDS`.
+Reservation settings (set in `.env`): `RESERVATION_TTL_SECONDS`, `SWEEP_INTERVAL_SECONDS`. Idempotency
+defaults: a claim protects an unfinished request for 30 s (`IDEMPOTENCY_LEASE_SECONDS`), and a duplicate waits
+up to 10 s for it (`IDEMPOTENCY_WAIT_SECONDS`).
 
 ## Run the tests
 

@@ -150,8 +150,63 @@ no longer exists. This is what lets the property test demand exact equality with
   now lives outside OneDrive, in `%USERPROFILE%\.venvs\aptos-p1`) and made checks tolerant of brief host load.
 - **Compose `x-app-env` anchor**: the replicas share one environment block (plus `REPLICA_ID`).
 
-### Phase 5+ dependencies noted (not implemented)
+### Phase 5+ dependencies noted (not implemented in Phase 4)
 - `POST /reservations` does not yet take an `Idempotency-Key` (Phase 5 wraps it).
 - `release_stock()` is ready for checkout compensation (Phase 7); checkout's `HELD → CHECKING_OUT` guard on
   `expires_at > now()` (Phase 7) is what makes the sweeper/checkout race safe; the sweeper already touches only
   `HELD` rows.
+
+## Phase 5 — Idempotency (2026-11-27)
+
+### What was built
+- `inventory/idempotency.py`: `fingerprint`, `begin` (claim / replay / wait / take over), `complete_in_tx`,
+  `complete`, `release`; exceptions `KeyReused`, `StillInProgress`, `LostOwnership`.
+- `inventory/reservations_api.py`: `process_reservation()` (idempotent processing, independent of HTTP so
+  tests drive the same code path) and the route, which now requires `Idempotency-Key`.
+- `inventory/reservations.py`: `reserve(..., on_hold=)` hook that runs inside the reservation's transaction
+  (used to store the response atomically with the hold). No other change to Phase 4 logic.
+- Migration `002_idempotency_response_text.sql`; settings `IDEMPOTENCY_LEASE_SECONDS` (30),
+  `IDEMPOTENCY_WAIT_SECONDS` (10).
+
+### How it works (summary of DESIGN §6.3 / §7.3)
+
+| Situation | Behaviour |
+|---|---|
+| New key | `INSERT … ON CONFLICT DO NOTHING` claims it (`IN_PROGRESS`, random `owner_token`, lease 30 s) |
+| Success | Stock hold **and** `DONE` + response body commit in one transaction (guarded by `owner_token`) |
+| `OUT_OF_STOCK`, `UNKNOWN_SKU/ZONE` | No side effect; response stored with a guarded single-statement update |
+| `STOCK_CONTENDED`, DB error, exception | Claim **released** (deleted) so a retry runs again; nothing stored |
+| Same key, `DONE` | Stored status + body returned byte for byte, `Idempotent-Replayed: true` |
+| Same key, different fingerprint | `422 IDEMPOTENCY_KEY_REUSED` |
+| Same key, `IN_PROGRESS`, lease valid | Poll every 50 ms up to 10 s, then `409 REQUEST_IN_PROGRESS` + `Retry-After: 1` |
+| Same key, `IN_PROGRESS`, lease expired | Take over by CAS on (observed `owner_token`, expired lease); exactly one caller wins |
+| Owner outlives its lease and is taken over | Its guarded write matches 0 rows → `LostOwnership` → its hold rolls back → it returns the new owner's stored result |
+| Invalid request (422 VALIDATION_ERROR) or missing/malformed key (400) | Rejected before any claim; the key stays unused |
+
+Why a stale `IN_PROGRESS` key is safe to take over: the effect and the `DONE` marker commit together, so
+`IN_PROGRESS` proves nothing was committed. The same reasoning does **not** hold for checkout (an order is
+created before the payment call); Phase 7 links `order_id` to the key and `begin()` already refuses to take
+over a key with a linked order.
+
+### Decisions and alternatives
+
+| Decision | Alternatives considered | Why |
+|---|---|---|
+| **Claim row first, own transaction; effect + response in one later transaction** | (a) Insert the key inside the business transaction and let the unique index block duplicates; (b) Redis `SET NX` lock; (c) unique constraint on a client key column in `reservations` | (a) fails for non-success outcomes (no row survives a rollback, so a duplicate re-executes and may get a *different* answer) and cannot work for checkout, whose work spans an HTTP call. (b) adds a second store that can disagree with Postgres. (c) only dedupes successes and cannot replay a stored response |
+| **Fingerprint = SHA-256 of validated, normalised request** | Hash raw body bytes | Raw bytes make `{"a":1,"b":2}` and `{"b":2,"a":1}` (or a split line) "different requests" though the API treats them identically, so legitimate retries from a different client library would be rejected |
+| **Store only decisive outcomes; release on transient ones** | Store everything (first response is permanent) | Storing `STOCK_CONTENDED` / 503 would make "retry" the permanent answer for that key |
+| **Store `OUT_OF_STOCK`** | Release it too, so a later retry might succeed | It is a definitive answer about that request; a client that wants a new attempt uses a new key. Keeps "same key → same answer" |
+| **Lost owner defers to the new owner** | Return its own (unstored) result | Two callers with one key could otherwise see different answers |
+| **`response_body` as text (migration 002)** | Keep `jsonb`, compare semantically | `jsonb` reorders object keys; the requirement is that a replay returns the original result. Measured: replays are byte-identical across replicas |
+| **Lease 30 s, wait 10 s** | Shorter lease | The lease must exceed the longest legitimate request (allocator up to ~0.35 s × 5 attempts + DB); a shorter lease risks taking over a live owner (still safe — guarded writes — but wasteful) |
+| **No key retention job** | Delete `DONE` keys after 24 h in the sweeper | Not needed for the assessment's scale; noted as a limit (DESIGN §11) |
+
+### Test-suite changes (and why)
+- Phase 4 API tests now send an `Idempotency-Key` (required since this phase).
+- **Time-based tests wait on database time, not a fixed sleep.** One Phase 4 expiry test failed once in the
+  full suite (passed 5/5 in isolation): it slept 1.2 s against a 1 s TTL, but the sweeper decides by the
+  database's wall clock, which under heavy host load can lag the test's monotonic clock. Product behaviour
+  was correct; the test margin was not. `World.wait_until_all_due()` now polls the database.
+- **Reservation-service and idempotency tests use the shared database** (prefixed data) instead of a fresh
+  database per test. Measured `CREATE DATABASE` at 1–3 s on Docker Desktop (fsync), with a 35 s outlier under
+  load; only the sweeper tests need a private database (exact sweep counts).

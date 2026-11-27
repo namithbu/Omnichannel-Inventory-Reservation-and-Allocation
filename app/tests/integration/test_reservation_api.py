@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -11,8 +12,11 @@ import pytest
 pytestmark = pytest.mark.integration
 
 
-def post(url, body):
-    return httpx.post(f"{url}/reservations", json=body, timeout=30)
+def post(url, body, key=None):
+    """POST /reservations with a fresh idempotency key unless one is given (Phase 5: the key is required)."""
+    # The zone carries the test's unique prefix, so World.cleanup() also removes these keys.
+    key = key or f"{body.get('zone', 'k')}-{uuid.uuid4().hex}"
+    return httpx.post(f"{url}/reservations", json=body, headers={"Idempotency-Key": key}, timeout=30)
 
 
 def body_for(world, short_lines):
@@ -24,7 +28,8 @@ async def race(service_urls, world, short_lines, count):
     async with httpx.AsyncClient(timeout=60) as client:
         targets = [service_urls["app1"], service_urls["app2"]]
         return await asyncio.gather(*[
-            client.post(f"{targets[i % 2]}/reservations", json=body_for(world, short_lines))
+            client.post(f"{targets[i % 2]}/reservations", json=body_for(world, short_lines),
+                        headers={"Idempotency-Key": world.new_key()})
             for i in range(count)])
 
 
@@ -83,7 +88,7 @@ def test_out_of_stock_is_409_with_shortfalls(service_urls, shared_world):
 ])
 def test_invalid_requests_are_422_and_change_nothing(service_urls, shared_world, make_body, code):
     w = shared_world.seed([("A", "N1", 2000)], km={"N1": 1})
-    r = post(service_urls["app1"], make_body(w))
+    r = post(service_urls["app1"], make_body(w), key=w.new_key())
     assert r.status_code == 422, r.text
     assert r.json()["error"] == code
     assert w.statuses() == {} and w.stock("A", "N1") == (2000, 0, 0)
@@ -91,7 +96,7 @@ def test_invalid_requests_are_422_and_change_nothing(service_urls, shared_world,
 
 def test_malformed_json_is_422(service_urls):
     r = httpx.post(f"{service_urls['app1']}/reservations", content=b"{not json",
-                   headers={"Content-Type": "application/json"}, timeout=10)
+                   headers={"Content-Type": "application/json", "Idempotency-Key": "k-malformed"}, timeout=10)
     assert r.status_code == 422 and r.json()["error"] == "VALIDATION_ERROR"
 
 

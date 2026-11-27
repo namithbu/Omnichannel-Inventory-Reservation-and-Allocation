@@ -18,7 +18,7 @@ import asyncio
 import logging
 import random
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -56,6 +56,10 @@ class Contended:
 
 ReserveOutcome = Reserved | OutOfStock | Contended
 
+# Runs inside the reservation's transaction, after the stock is held. Used by the idempotency layer to store
+# the response atomically with the hold. If it raises, the whole hold rolls back.
+OnHold = Callable[[AsyncConnection, Reserved], Awaitable[None]]
+
 
 class UnknownSkus(ValueError):
     def __init__(self, skus: Sequence[str]) -> None:
@@ -89,6 +93,7 @@ async def reserve(
     ttl_s: int,
     limits: SearchLimits,
     max_attempts: int,
+    on_hold: OnHold | None = None,
 ) -> ReserveOutcome:
     """Hold `lines` for `ttl_s` seconds, or explain why not. All-or-nothing (assumption A6)."""
     await check_references(pool, zone, list(lines))
@@ -100,17 +105,19 @@ async def reserve(
             return OutOfStock(result.shortfalls)
         plan = result
 
-        async def hold(conn: AsyncConnection) -> tuple[uuid.UUID, datetime]:
-            return await apply_plan(conn, zone, plan, ttl_s)
+        async def hold(conn: AsyncConnection, plan: Plan = plan, attempt: int = attempt) -> Reserved:
+            reservation_id, expires_at = await apply_plan(conn, zone, plan, ttl_s)
+            reserved = Reserved(reservation_id, expires_at, plan, attempt)
+            if on_hold is not None:
+                await on_hold(conn, reserved)
+            return reserved
 
         try:
-            reservation_id, expires_at = await run_tx(pool, hold)
+            return await run_tx(pool, hold)
         except StockConflict as conflict:
             log.info("reservation attempt %d/%d lost a race on (%s, %s); re-planning",
                      attempt, max_attempts, conflict.sku, conflict.node_id)
             await asyncio.sleep(random.uniform(0, 0.005 * attempt))
-            continue
-        return Reserved(reservation_id, expires_at, plan, attempt)
 
     log.warning("reservation gave up after %d contended attempts (zone %s)", max_attempts, zone)
     return Contended(max_attempts)

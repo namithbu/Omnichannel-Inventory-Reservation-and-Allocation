@@ -61,6 +61,9 @@ class Settings:
     sweep_batch_size: int = 100
     alloc_max_shipments: int = 4
     alloc_budget: int = 100_000
+    # Idempotency (DESIGN §7.3)
+    idempotency_lease_s: int = 30
+    idempotency_wait_s: float = 10.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -92,6 +95,8 @@ class Settings:
             sweep_batch_size=_int(env, "SWEEP_BATCH_SIZE", default=100, minimum=1),
             alloc_max_shipments=_int(env, "ALLOC_MAX_SHIPMENTS", default=4, minimum=1),
             alloc_budget=_int(env, "ALLOC_BUDGET", default=100_000, minimum=1),
+            idempotency_lease_s=_int(env, "IDEMPOTENCY_LEASE_SECONDS", default=30, minimum=1),
+            idempotency_wait_s=_float(env, "IDEMPOTENCY_WAIT_SECONDS", default=10.0, minimum=0.0),
         )
 
 

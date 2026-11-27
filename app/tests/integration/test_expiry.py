@@ -39,7 +39,7 @@ def test_expired_reservation_is_marked_and_its_stock_returned(world):
             await reserve(pool, world.zone, world.lines({"A": 3, "B": 1}), ttl_s=1, limits=LIMITS, max_attempts=1)
             assert world.stock("A", "N1") == (7, 3, 0)          # the PDF's "immediately: 7 and 3"
             assert await sweep_expired(pool, 100) == 0           # not due yet
-            await asyncio.sleep(1.2)
+            await asyncio.to_thread(world.wait_until_all_due)    # 1 s TTL elapses (by database time)
             return await sweep_expired(pool, 100)
     assert asyncio.run(main()) == 1
     assert world.stock("A", "N1") == (10, 0, 0) and world.stock("B", "N2") == (4, 0, 0)
@@ -124,7 +124,7 @@ def test_reserving_while_sweeping_keeps_every_invariant(world):
             sweepers = [asyncio.create_task(sweeper(pool, stop)) for _ in range(3)]
             await asyncio.gather(*[buyer(pool) for _ in range(10)])
             world.assert_invariants()                       # mid-run: holds and stock agree
-            await asyncio.sleep(1.1)                         # let the last holds expire
+            await asyncio.to_thread(world.wait_until_all_due)   # let the last holds expire (DB time)
             stop.set()
             await asyncio.gather(*sweepers)
             await sweep_until_idle(pool)

@@ -338,7 +338,7 @@ transaction as each transition.
 | `endpoint`, `idem_key` | text | composite PK |
 | `request_hash` | text | SHA-256 of the canonical request |
 | `status` | text CHECK IN ('IN_PROGRESS','DONE') | |
-| `response_code`, `response_body` | int, jsonb | the stored original response |
+| `response_code`, `response_body` | int, text | the stored original response, byte for byte (text since migration 002) |
 | `order_id` | uuid NULL FK | set in the same transaction that creates the order |
 | `owner_token` | uuid | random id of the request that currently holds the claim |
 | `locked_until` | timestamptz | the owner's claim expires after this |
@@ -469,6 +469,24 @@ snapshot (up to 5 attempts). If the fresh snapshot shows the cart cannot be fill
 
 There is one more layer: even if idempotency had a bug, `UNIQUE (orders.reservation_id)` still prevents two
 orders for one reservation.
+
+**Refinements made while implementing (Phase 5):**
+5. **Request identity** is the SHA-256 of the endpoint plus the *validated, normalised* request in canonical
+   JSON. For reservations that is the zone plus duplicate-merged lines sorted by SKU, so field order, line
+   order and a SKU split over several lines do not change identity. A request that fails validation never
+   claims a key.
+6. **Only decisive outcomes are stored:** 201, `409 OUT_OF_STOCK`, `422 UNKNOWN_SKU/ZONE`. Transient outcomes
+   (`409 STOCK_CONTENDED`, database errors, crashes) **release the claim** instead (or, if the owner died,
+   its lease expires). Otherwise "please retry" would become the key's permanent answer and a retry with the
+   same key could never succeed.
+7. **An owner that lost its claim defers to the new owner.** Its guarded write fails, its transaction rolls
+   back, and it waits for and returns the new owner's stored response. Every caller holding a key sees the
+   same answer.
+8. **Responses are stored verbatim** (migration 002: `response_body` is `text`, not `jsonb`, which reorders
+   keys), so a replay is byte-identical and carries `Idempotent-Replayed: true`.
+9. **A takeover compares the observed `owner_token`** as well as the expired lease, so of several callers
+   seeing the same stale claim exactly one takes it over.
+10. **Replaying an expired reservation** returns the original 201; it does not create a new hold.
 
 ### 7.4 Preventing duplicate payment
 - `payment_ref = order_id`, and there is one order per reservation, so one cart has exactly one possible
@@ -670,7 +688,10 @@ unit; otherwise a smaller set would also have been feasible.
 
 ## 10. API contract
 
-All writes require an `Idempotency-Key` header; a missing key → `400`. Amounts are in integer minor units.
+All writes require an `Idempotency-Key` header (1–255 printable ASCII characters); missing →
+`400 IDEMPOTENCY_KEY_REQUIRED`, malformed → `400 INVALID_IDEMPOTENCY_KEY`, reused with a different request →
+`422 IDEMPOTENCY_KEY_REUSED`, still being processed after the wait → `409 REQUEST_IN_PROGRESS` (Retry-After: 1).
+Replays carry `Idempotent-Replayed: true`. Amounts are in integer minor units.
 
 | Method & path | Success | Errors |
 |---|---|---|
@@ -691,6 +712,7 @@ All writes require an `Idempotency-Key` header; a missing key → `400`. Amounts
 | `UNKNOWN_DEADLINE_SECONDS` | 60 | when unknown payments are voided |
 | `SWEEP_INTERVAL_SECONDS` / batch | 1 / 100 | expiry sweeper |
 | `IDEMPOTENCY_WAIT_SECONDS` | 10 | how long a duplicate waits |
+| `IDEMPOTENCY_LEASE_SECONDS` | 30 | how long a claim protects an unfinished request before a retry may take it over |
 | `ALLOC_MAX_SHIPMENTS` (K) / `ALLOC_BUDGET` | 4 / 100,000 | search bound |
 
 Tests set short TTLs and deadlines through these variables.
@@ -775,3 +797,4 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Phase 2: schema migrations run in a one-shot `migrate` container before the replicas start (§4.1) | Exactly one process changes the schema; replicas never serve on a half-built schema. Details in IMPLEMENTATION_NOTES |
 | 2026-11-27 | Phase 3: tie-break defined as the sorted `(km, id)` list (§8.1); plain subset enumeration replaced by branch-and-bound with distance and two coverage bounds (§8.3); quality labels `optimal / min_shipments / heuristic` plus a proven shipment lower bound replace the single `optimal` flag | With this tie-break, pruning provably preserves the exact winner, so tests can demand equality with brute force. Branch-and-bound was needed for 8-line scarce carts (measured). The three labels say precisely what is and is not proven |
 | 2026-11-27 | Phase 4: assumption A18 (zone eligibility; unknown SKU/zone are 422); reservation API contract detailed (§10) | Implementation needed an explicit answer; no design decision changed |
+| 2026-11-27 | Phase 5: §7.3 items 5–10 (request identity; only decisive outcomes stored, transient ones release the claim; lost owner defers to new owner; verbatim storage via migration 002; token-compared takeover; replay after expiry) | The Phase 1 text did not say which outcomes become permanent or what a superseded owner returns; storing "retry" permanently would trap clients, and jsonb would break byte-identical replays |

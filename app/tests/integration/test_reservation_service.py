@@ -21,6 +21,13 @@ pytestmark = pytest.mark.integration
 LIMITS = SearchLimits()
 
 
+@pytest.fixture
+def world(shared_world):
+    """Shared database with prefixed, isolated data. These tests never let a hold expire, so the replicas'
+    sweepers cannot interfere, and they avoid the 1-3 s cost of creating a private database per test."""
+    return shared_world
+
+
 def do_reserve(world, short_lines, *, ttl_s=300, max_attempts=5, limits=LIMITS):
     async def main():
         async with open_pool(world.url) as pool:

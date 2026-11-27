@@ -28,6 +28,13 @@ class World:
     def lines(self, short: Mapping[str, int]) -> dict[str, int]:
         return {self.sku(s): q for s, q in short.items()}
 
+    def new_key(self) -> str:
+        """A fresh idempotency key, prefixed so cleanup can find it."""
+        return self.prefix + uuid.uuid4().hex
+
+    def reservation_count(self) -> int:
+        return sum(self.statuses().values())
+
     # --- setup / teardown ----------------------------------------------------------------------------------
     def seed(self, rows: Iterable[tuple], km: Mapping[str, int]) -> World:
         """rows: (sku, node, available) or (sku, node, available, safety_stock), short names.
@@ -51,6 +58,7 @@ class World:
     def cleanup(self) -> None:
         like = self.prefix + "%"
         with psycopg.connect(self.url, autocommit=True) as conn, conn.transaction():
+            conn.execute("DELETE FROM idempotency_keys WHERE idem_key LIKE %s", (like,))
             conn.execute("DELETE FROM reservation_lines WHERE sku LIKE %s", (like,))
             conn.execute("DELETE FROM reservations WHERE zone_id = %s", (self.zone,))
             conn.execute("DELETE FROM stock WHERE sku LIKE %s", (like,))
@@ -91,6 +99,22 @@ class World:
             return conn.execute(
                 "UPDATE reservations SET expires_at = now() - interval '1 second' "
                 "WHERE zone_id = %s AND status = 'HELD'", (self.zone,)).rowcount
+
+    def wait_until_all_due(self, timeout_s: float = 10.0) -> None:
+        """Wait until every HELD reservation is past its expiry by DATABASE time, which is what the sweeper
+        uses. A fixed sleep in the test process is not enough: under heavy host load the VM's wall clock can
+        lag the monotonic clock the test sleeps on."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with psycopg.connect(self.url) as conn:
+                pending = conn.execute(
+                    "SELECT count(*) FROM reservations WHERE zone_id = %s AND status = 'HELD' "
+                    "AND expires_at >= now()", (self.zone,)).fetchone()[0]
+            if not pending:
+                return
+            if time.monotonic() > deadline:
+                raise AssertionError(f"{pending} reservations still not due after {timeout_s}s")
+            time.sleep(0.05)
 
     def wait_until_no_held(self, timeout_s: float = 10.0) -> None:
         deadline = time.monotonic() + timeout_s

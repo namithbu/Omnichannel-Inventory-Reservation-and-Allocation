@@ -9,7 +9,7 @@ Every entry below was actually executed. Raw outputs of harness runs are stored 
 | Unit + integration tests | Hard core covered by tests | `docker compose run --rm tests` | 76 passed: infrastructure (Phase 2) + allocator (Phase 3) |
 | 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | _Phase 9_ | _not run_ |
 | Safety stock / allocation validity | No node below safety stock; no allocation without stock | _Phase 9_ | _not run_ (DB constraints tested, see below) |
-| 500 idempotency replays | Identical responses, no new orders | _Phase 9_ | _not run_ |
+| 500 idempotency replays | Identical responses, no new orders | Harness: _Phase 9_ | Reservations: byte-identical replays and one effect per key verified (Phase 5, incl. 200 keys retried after `kill -9`). Checkout and the 500-key harness run: _Phases 7, 9_ |
 | `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | _Phase 9_ | _not run_ |
 | Allocation vs greedy | Split-shipment rate strictly below greedy | `python -m benchmarks.allocator_bench` (pure function); harness via API in Phase 9 | Pure function: strictly below on every multi-line scenario except flash-sale 5/8 lines, where both are 100% but shipments per order drop 4.78 → 2.51 and 7.33 → 3.23 (see Phase 3). API run: _Phase 9_ |
 
@@ -153,4 +153,42 @@ sweepers cannot interfere with exact counts. The API tests use the shared databa
   into `deps → runtime` / `deps → test`.
 
 ### Outstanding
-- Idempotency keys on `POST /reservations`: Phase 5.
+- Idempotency keys on `POST /reservations`: done in Phase 5.
+
+## Phase 5 — Idempotency (2026-11-27)
+
+### Automated tests — 156 passed (36 new)
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm --build tests pytest -q --durations=5` | **156 passed** in 53.3 s (slowest test 3.6 s) |
+| Phase 4 + 5 integration files repeated 2× (`test_idempotency*`, `test_expiry`, `test_reservation_*`) | 64 passed (33.3 s), 64 passed (31.0 s) |
+| Earlier run, before the test-suite changes below | 155 passed, **1 failed** (`test_expired_reservation_is_marked_and_its_stock_returned`) — see "Issues" |
+
+| Suite | Tests | What they prove |
+|---|---|---|
+| `unit/test_request_identity.py` | 14 | Line order and split lines do not change identity; any difference in zone, SKU or quantity does; key format (1–255 printable ASCII) |
+| `integration/test_idempotency.py` (real Postgres, in-process, same code path as the route) | 15 | First call then replay: byte-identical body, `Idempotent-Replayed`, one reservation, stock deducted once (also the "client timed out, server finished" case); equivalent request replays, different one → `KeyReused`; different keys independent; `OUT_OF_STOCK` stored and replayed even after restock; `UNKNOWN_SKU` stored; **`STOCK_CONTENDED` not stored, retry with same key succeeds**; **30 simultaneous same-key calls → 1 execution, 29 replays, 1 reservation**; caller arriving mid-flight waits and gets the result; wait budget exceeded → `StillInProgress`; **crashed owner blocks until its lease expires, then a retry takes over**; **stale owner finishing after takeover is rolled back and returns the new owner's result (one reservation, stock deducted once)**; DB error releases the claim; DB error + failed release recovers after the lease; unfinished request survives a restart; replay after expiry returns the original and holds nothing |
+| `integration/test_idempotency_api.py` (HTTP, both replicas) | 7 | Missing key → 400, oversized key → 400, nothing reserved; invalid body does not consume the key; replay on the other replica byte-identical; key reuse with a different payload → 422; **40 same-key requests split across app1/app2 → 40 × 201, one body, one execution, one reservation**; 20 different keys at once → 20 reservations; replay after the replicas' sweeper expired the hold returns the original |
+| Phase 4 API tests | 20 (updated) | Now send `Idempotency-Key`; all pass unchanged otherwise |
+
+### Manual verifications on the running stack
+
+| # | Verification | Observed |
+|---|---|---|
+| 1 | Smoke via curl-equivalent: first on app1, replay on app2, different qty, no key, equivalent body (split lines, reordered fields) | 201; 201 replayed (same `reservation_id`); 422; 400; 201 replayed. DB: one reservation, stock 8/2 |
+| 2 | Migration 002 on the running stack | `applied migration 002_idempotency_response_text.sql`; replicas report schema 002 |
+| 3 | **200 keyed requests sent directly to app1, `kill -9` at 0.3 s, then every key retried via nginx until settled** | Phase 1: 50 in-flight requests cut off, 150 refused. Phase 2: orphaned claims answered `REQUEST_IN_PROGRESS` until their 30 s lease expired, then app2 took over 49 of them (49 "taking over" log lines). Final: **200 × 201, exactly 200 reservations, exactly 200 stored 201 responses, same reservation IDs**, invariants hold |
+
+### Issues found and fixed
+1. **Flaky expiry test (Phase 4).** Failed once in a full run, passed 5/5 alone. Cause: test slept 1.2 s on the
+   container's monotonic clock against a 1 s TTL that the sweeper evaluates on the database's wall clock;
+   under host load the VM clock lagged. Fix: tests wait until reservations are due *by database time*.
+   No product change.
+2. **Slow and erratic suite (33 s → 95 s → 183 s across repeats).** Cause: `CREATE/DROP DATABASE` per test
+   (measured 1–3 s each on Docker Desktop, one 35 s outlier). Fix: only the sweeper tests use a private
+   database; the rest use the shared one with prefixed data. Repeats now 31–33 s.
+
+### Outstanding
+- Idempotency for `POST /checkout`: Phase 7 (the key layer is ready; it already refuses to take over a key with a
+  linked order).
