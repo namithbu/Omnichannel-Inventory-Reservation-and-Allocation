@@ -177,7 +177,7 @@ while running on two servers at once.
 | A13 | What does "5,000 concurrent" mean? | 5,000 requests with up to about 200 in flight. | Connection pools and timeouts are sized for this. |
 | A14 | When does the "after 6 minutes" check start? | After the load stops. | Bound proven in §7.8. |
 | A15 | Where does stock come from? | The harness seeds it directly in the database. There is no restock or seed API. | `initial` is a fixed baseline per row. A restock would raise `initial` and `available` together. Because seeding is not an API, "every write takes an Idempotency-Key" applies to every endpoint that exists. |
-| A16 | What can the payment provider do? | The provider (1) deduplicates charges by a client-supplied `payment_ref`, (2) answers a status query by `payment_ref`, and (3) supports a void that refunds a captured charge or, for an unseen ref, records a tombstone that rejects any later charge. Real providers offer the same primitives (idempotency keys, retrieve, cancel/refund). For a timed-out charge, the mock **records the outcome before delaying its reply**: this models "the provider charged but the response was lost". | H2 relies on these three primitives. The harness mock must implement them exactly. |
+| A16 | What can the payment provider do? | The provider (1) deduplicates charges by a client-supplied `payment_ref`, (2) answers a status query by `payment_ref`, and (3) supports a void that refunds a captured charge or, for an unseen ref, records a tombstone that rejects any later charge. Real providers offer the same primitives (idempotency keys, retrieve, cancel/refund). For a timed-out charge, the mock **records the outcome before delaying its reply**: this models "the provider charged but the response was lost". **Implemented in Phase 6:** one row per ref in the mock's own `payments` database (survives restarts); states `CHARGED` / `DECLINED` / `VOIDED` with `captured` / `refunded` flags guarded by CHECK constraints; a query of an unseen ref is `404 NOT_FOUND`; voiding a `DECLINED` charge is a no-op; a charge response is a snapshot, so the truth is always a query away. | H2 relies on these three primitives. The harness mock must implement them exactly. |
 | A18 | Which nodes can fill an order for a zone? Is an unknown SKU "out of stock"? | Only nodes with a `node_distances` row for the order's zone deliver there; others are not candidates. An unknown SKU or zone is a client error (`422 UNKNOWN_SKU` / `UNKNOWN_ZONE`), not `409 OUT_OF_STOCK`. | The stock snapshot joins `node_distances`; references are checked before allocating. |
 | A17 | Is `POST /allocations/preview` a write? | No. It reads stock and changes nothing, so it does not take an idempotency key. | The harness can compare optimal and greedy plans on the same stock without side effects. |
 
@@ -207,8 +207,10 @@ while running on two servers at once.
             │ PostgreSQL 16             │  │ Payment mock (harness/)   │
             │ single source of truth:   │  │ charge / query / void,    │
             │ stock, reservations,      │  │ deduplicated by           │
-            │ orders, shipments,        │  │ payment_ref               │
-            │ idempotency keys          │  └───────────────────────────┘
+            │ orders, shipments,        │  │ payment_ref; own          │
+            │ idempotency keys          │  │ `payments` database on    │
+            │ (+ separate `payments` DB │  │ the same Postgres server  │
+            │  owned by the mock)       │  └───────────────────────────┘
             └───────────────────────────┘
 ```
 - **Stack:** Python 3.13 (the same version in containers and in the local virtualenv), FastAPI, psycopg 3 with raw SQL (the locking SQL must be visible and
@@ -798,3 +800,4 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Phase 3: tie-break defined as the sorted `(km, id)` list (§8.1); plain subset enumeration replaced by branch-and-bound with distance and two coverage bounds (§8.3); quality labels `optimal / min_shipments / heuristic` plus a proven shipment lower bound replace the single `optimal` flag | With this tie-break, pruning provably preserves the exact winner, so tests can demand equality with brute force. Branch-and-bound was needed for 8-line scarce carts (measured). The three labels say precisely what is and is not proven |
 | 2026-11-27 | Phase 4: assumption A18 (zone eligibility; unknown SKU/zone are 422); reservation API contract detailed (§10) | Implementation needed an explicit answer; no design decision changed |
 | 2026-11-27 | Phase 5: §7.3 items 5–10 (request identity; only decisive outcomes stored, transient ones release the claim; lost owner defers to new owner; verbatim storage via migration 002; token-compared takeover; replay after expiry) | The Phase 1 text did not say which outcomes become permanent or what a superseded owner returns; storing "retry" permanently would trap clients, and jsonb would break byte-identical replays |
+| 2026-11-27 | Phase 6: payment mock persists in its own `payments` database; outcome per ref is a deterministic function of the ref (or a forced test token); void is one atomic upsert; details added to A16 and the component diagram | Restarts must not lose payment state; a retry must never re-roll an outcome; charge/void races must never leave money taken |

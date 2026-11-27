@@ -192,3 +192,35 @@ sweepers cannot interfere with exact counts. The API tests use the shared databa
 ### Outstanding
 - Idempotency for `POST /checkout`: Phase 7 (the key layer is ready; it already refuses to take over a key with a
   linked order).
+
+## Phase 6 — Payment mock: charge, query, void (2026-11-27)
+
+### Automated tests — 190 passed (34 new)
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm --build tests pytest tests/integration/test_payment_mock.py -q` | **34 passed** in 20.5 s |
+| `docker compose run --rm tests` (complete suite) | **190 passed** in 62.2 s |
+
+`integration/test_payment_mock.py` — black-box HTTP against the running mock, cross-checked in its `payments`
+database:
+
+| Area | Tests | What they prove |
+|---|---|---|
+| Charge | 14 | Approve → `CHARGED` (captured) in DB; decline → `DECLINED`, no money; 8 invalid payloads → 422, nothing recorded; duplicate → stored record replayed, one row; different amount or card → 409, original untouched; **30 concurrent same-ref charges → 1 payment, 29 replays, identical record** |
+| Uncertain outcomes | 5 | **Charge recorded before the delayed response** (client timed out at 0.5 s; DB and query already show `CHARGED`); retry after timeout is an immediate replay (< 2 s), still one row; a patient caller gets the late success (≥ 4.5 s); **lost-before-processing: NOT_FOUND → void tombstones → late charge refused, no money**; void landing while a charge response is still in flight refunds it (the late response is a stale snapshot; a query shows `VOIDED`) |
+| Query | 2 | Charged/declined queries return the persisted record, 10 repeats byte-identical; unknown ref → 404 `NOT_FOUND` |
+| Void | 5 | Void refunds; 3 repeats return the identical record (no new `updated_at`); void of unknown ref = tombstone, later charges (incl. a timeout token) refused without delay; void of declined is a no-op; **40 concurrent charge/void races → all `VOIDED` with captured = refunded (no money held either way)**; 20 concurrent voids agree |
+| Persistence guards, ledger, determinism | 8 | Database rejects 5 incoherent money states (CHECK); ledger counts and `held_minor` correct; **1,500 random-token charges: decline and lost-request rates within tolerance of 15% / 2.5%; re-charging a lost ref stays lost (deterministic, no re-roll)**; health OK |
+
+### Manual verifications on the running stack
+
+| # | Verification | Observed |
+|---|---|---|
+| 1 | Charge, duplicate, conflicting amount, query, void, charge-after-void, timed-out charge + immediate query, unknown query, tombstone + late charge | 200 CHARGED; 200 replayed; 409; 200 CHARGED; 200 VOIDED refunded; 200 VOIDED replayed; client timeout then query 200 CHARGED; 404; 200 VOIDED (no amount); 200 VOIDED replayed |
+| 2 | **Mock restart** (`docker compose restart payment-mock`) | Charge and tombstone recorded before the restart are returned unchanged after it; the tombstone still refuses a late charge |
+| 3 | **Database outage** (`docker compose stop postgres`, charge, `start`) | During: charge → `503 PAYMENT_STORE_UNAVAILABLE`, health 503, warning logged. After: query → 404 (nothing half-recorded), retried charge → 200 `CHARGED`, health 200 |
+| 4 | App replica → mock connectivity (Phase 7 path) | `app1` reached `http://payment-mock:8000/healthz` → `{"status":"ok"}` |
+
+### Outstanding
+- The saga that uses the mock (charge → unknown → query/void): Phase 7.

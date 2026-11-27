@@ -210,3 +210,60 @@ over a key with a linked order.
 - **Reservation-service and idempotency tests use the shared database** (prefixed data) instead of a fresh
   database per test. Measured `CREATE DATABASE` at 1–3 s on Docker Desktop (fsync), with a 35 s outlier under
   load; only the sweeper tests need a private database (exact sweep counts).
+
+## Phase 6 — Payment mock: charge, query, void (2026-11-27)
+
+### What was built (all in `harness/payment_mock/`, outside the application)
+- `outcomes.py`: pure decision function for a new charge (forced test tokens, or deterministic by ref).
+- `app.py`: the provider API, its persistence, startup (creates its own database), error handling.
+- Compose: the mock gets `PAYMENT_DATABASE_URL` and rate/delay settings and waits for Postgres; the tests
+  service gets `PAYMENT_URL` and `TEST_PAYMENTS_DATABASE_URL`.
+- No application code or migration changed. The app is not wired to the mock yet (Phase 7).
+
+### API contract
+
+| Request | Response |
+|---|---|
+| `POST /charges {payment_ref (1–128), amount_minor (int > 0), card_token (1–64)}` | `200` record + `replayed` (true if the ref already existed). New outcome `CHARGED` or `DECLINED`. `409 PAYMENT_REF_CONFLICT` if the ref exists with a different amount or card. `504` after the delay for a request "lost before processing". `422 VALIDATION_ERROR`. `503 PAYMENT_STORE_UNAVAILABLE` (outcome unknown → query) |
+| `GET /charges/{ref}` | `200` persisted record, or `404 {"status":"NOT_FOUND"}` |
+| `POST /charges/{ref}/void` | `200` final record: `VOIDED` (refunded, or tombstone with `captured:false`), or `DECLINED` unchanged. Idempotent |
+| `GET /charges?ref_prefix=` | `{count, held_minor, payments[]}`, ledger for the invariant checker |
+| `GET /healthz` | `200` / `503` (checks its database) |
+
+Record fields: `payment_ref, status, amount_minor, captured, refunded, created_at, updated_at`.
+
+Test tokens: `tok_ok` (approve), `tok_decline`, `tok_timeout_charged` (recorded as charged, response delayed),
+`tok_timeout_notcharged` (nothing recorded, delayed 504). Any other token: 15% decline, 5% timeout (split
+evenly between the two timeout kinds), decided by a hash of the `payment_ref`.
+
+### State model
+
+```
+(no row) --charge: approve--> CHARGED (captured) --void--> VOIDED (captured, refunded)
+(no row) --charge: decline--> DECLINED                     void: no-op
+(no row) --void-------------> VOIDED tombstone (never captured, no amount)
+VOIDED   --charge-----------> VOIDED (refused: replay, no money moves)
+```
+CHECK constraints make incoherent money states unstorable: `CHARGED` ⇒ captured ∧ ¬refunded; `DECLINED` ⇒
+¬captured; `VOIDED` ⇒ captured = refunded; amount is NULL exactly for tombstones.
+
+### Decisions and alternatives
+
+| Decision | Alternatives considered | Why |
+|---|---|---|
+| **Persist in a separate `payments` database on the existing Postgres** | In-memory dict; SQLite file on a volume; a second Postgres container; tables inside the app's database | In-memory loses state on restart (forbidden). SQLite would serialise writes and make DB-outage behaviour hard to demonstrate. A second Postgres adds a container for no benefit. Sharing the app's database would blur the boundary between "our system" and "the provider" |
+| **Charge = `INSERT … ON CONFLICT DO NOTHING`, then read the winner** | Check-then-insert; advisory lock per ref | One atomic statement decides the single winner, so 30 concurrent duplicates produce one payment (tested) |
+| **Void = one atomic upsert covering "no row", `CHARGED`, `DECLINED`, `VOIDED`** | Read the state then branch | Read-then-write would let a charge slip in between and survive a void. With the upsert, a charge/void race ends with no money held in either order (40 races tested) |
+| **Outcome is a deterministic function of the ref** (SHA-256 buckets) | `random.random()` per request | A retry or concurrent duplicate can never "roll again"; harness runs are reproducible; a "lost" request stays lost on retry, so only a void (tombstone) resolves it — exactly what the saga must handle |
+| **Commit, then delay** (timeout-charged) | Delay inside the transaction | The provider-charged-but-response-lost case must be visible to a query immediately (tested at 0.5 s into a 5 s delay) and must not hold a row lock while sleeping |
+| **Lost-before-processing records nothing** | Record a `PENDING` row | Models a request that never reached the provider: a query must say `NOT_FOUND`, and only a void makes "not charged" final (DESIGN H2) |
+| **Same ref, different amount/card → 409, never a second charge** | Treat as a new charge; silently replay | A ref is one payment; reusing it for different money is a client bug that must be visible |
+| **Void of `DECLINED` = no-op** | Move it to `VOIDED` | No money moved; keeping `DECLINED` preserves what actually happened for the ledger |
+| **Mock creates its own database at startup** (with retry) | Use the app's migration runner | The mock is a separate system with one table; coupling it to the app's migrations would mix the two |
+
+### Notes for Phase 7 (not implemented)
+- The app has no payment client yet; it will call `http://payment-mock:8000` (reachability from `app1` verified)
+  with a 2 s timeout, so `tok_timeout_*` (5 s delay) always produces an "unknown" for the saga.
+- A charge response is a snapshot: the saga must resolve "unknown" with `GET /charges/{ref}`, and must treat a
+  `503` from the mock like a timeout.
+- `404 NOT_FOUND` after a timeout is not "not charged"; the saga must void (tombstone) before releasing stock.

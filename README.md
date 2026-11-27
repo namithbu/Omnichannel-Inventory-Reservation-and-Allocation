@@ -2,9 +2,9 @@
 
 Aptos Intern Hiring 2027 coding assessment, problem P1.
 
-> **Status:** Phase 5 complete: infrastructure, allocation engine, idempotent `POST /reservations` with
-> zero-oversell holds, and the expiry sweeper on both replicas. Checkout, payments and recovery are not
-> implemented yet. See `docs/DESIGN.md` for the agreed design.
+> **Status:** Phase 6 complete: infrastructure, allocation engine, idempotent `POST /reservations` with
+> zero-oversell holds, the expiry sweeper on both replicas, and a persistent payment mock (charge / query /
+> void with tombstones). Checkout and saga recovery are not implemented yet. See `docs/DESIGN.md`.
 
 ## Prerequisites
 
@@ -38,7 +38,7 @@ docker compose down -v                # stop and delete the database (fresh star
 | `migrate` | — | One-shot: applies schema migrations, then exits 0. The replicas start only after it succeeds |
 | `app1`, `app2` | 127.0.0.1:8001, 8002 | Two identical application replicas (FastAPI) |
 | `nginx` | 8080 | Load balancer in front of `app1` and `app2` |
-| `payment-mock` | 127.0.0.1:8090 | Mock payment provider (in `harness/`, not application code) |
+| `payment-mock` | 127.0.0.1:8090 | Mock payment provider (in `harness/`, not application code); persists to its own `payments` database |
 | `tests` | — | Test runner; only started by `docker compose run --rm tests` |
 
 Startup order is enforced by health conditions:
@@ -85,6 +85,27 @@ Expired holds are released automatically by a sweeper running in every replica (
 Reservation settings (set in `.env`): `RESERVATION_TTL_SECONDS`, `SWEEP_INTERVAL_SECONDS`. Idempotency
 defaults: a claim protects an unfinished request for 30 s (`IDEMPOTENCY_LEASE_SECONDS`), and a duplicate waits
 up to 10 s for it (`IDEMPOTENCY_WAIT_SECONDS`).
+
+## Payment mock
+
+A stand-in for the card provider, used by checkout (Phase 7). Every operation is keyed by `payment_ref`.
+
+```bash
+curl -s -X POST localhost:8090/charges -H "Content-Type: application/json" \
+  -d '{"payment_ref":"order-1","amount_minor":2500,"card_token":"tok_ok"}'   # CHARGED (repeat = replay)
+curl -s localhost:8090/charges/order-1                                      # persisted state, or 404 NOT_FOUND
+curl -s -X POST localhost:8090/charges/order-1/void                         # refund, or tombstone an unseen ref
+curl -s "localhost:8090/charges?ref_prefix=order-"                          # ledger
+```
+
+| `card_token` | Outcome |
+|---|---|
+| `tok_ok` / `tok_decline` | Approved / declined |
+| `tok_timeout_charged` | Charged and recorded, response delayed 5 s (the caller times out) |
+| `tok_timeout_notcharged` | Nothing recorded, `504` after 5 s (request lost before processing) |
+| anything else | 15% decline, 5% timeout; decided by a hash of `payment_ref`, so a retry never changes the outcome |
+
+Settings: `PAYMENT_DECLINE_RATE`, `PAYMENT_TIMEOUT_RATE`, `PAYMENT_TIMEOUT_DELAY_SECONDS` (in `.env`).
 
 ## Run the tests
 

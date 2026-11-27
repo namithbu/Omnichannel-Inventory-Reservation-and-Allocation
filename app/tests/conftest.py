@@ -29,6 +29,16 @@ def database_url() -> str:
 
 
 @pytest.fixture(scope="session")
+def payment_url() -> str:
+    return os.environ.get("PAYMENT_URL", "http://127.0.0.1:8090")
+
+
+@pytest.fixture(scope="session")
+def payments_database_url() -> str:
+    return os.environ.get("TEST_PAYMENTS_DATABASE_URL", "postgresql://inventory:inventory@127.0.0.1:55432/payments")
+
+
+@pytest.fixture(scope="session")
 def service_urls() -> dict[str, str]:
     return {
         "app1": os.environ.get("APP1_URL", "http://127.0.0.1:8001"),

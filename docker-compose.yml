@@ -94,6 +94,17 @@ services:
     build: ./harness/payment_mock
     image: p1-payment-mock:local
     restart: unless-stopped
+    # The mock owns a separate `payments` database on the same Postgres server (created on first start,
+    # persisted in the pgdata volume): its records survive mock restarts, and it shares nothing with the
+    # application's schema, as a real external provider would not.
+    environment:
+      PAYMENT_DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/payments
+      PAYMENT_DECLINE_RATE: ${PAYMENT_DECLINE_RATE:-0.15}
+      PAYMENT_TIMEOUT_RATE: ${PAYMENT_TIMEOUT_RATE:-0.05}
+      PAYMENT_TIMEOUT_DELAY_SECONDS: ${PAYMENT_TIMEOUT_DELAY_SECONDS:-5}
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8090:8000"
     healthcheck:
@@ -132,8 +143,12 @@ services:
       APP1_URL: http://app1:8000
       APP2_URL: http://app2:8000
       LB_URL: http://nginx
+      PAYMENT_URL: http://payment-mock:8000
+      TEST_PAYMENTS_DATABASE_URL: postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/payments
     depends_on:
       nginx:
+        condition: service_healthy
+      payment-mock:
         condition: service_healthy
 
 volumes:
