@@ -6,13 +6,12 @@ Every entry below was actually executed. Raw outputs of harness runs are stored 
 
 | Check | Definition of Done item | Command | Result |
 |---|---|---|---|
-| Unit + integration tests | Hard core covered by tests | `docker compose run --rm tests` | 76 passed: infrastructure (Phase 2) + allocator (Phase 3) |
-| 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | _Phase 9_ | _not run_ |
-| Safety stock / allocation validity | No node below safety stock; no allocation without stock | _Phase 9_ | _not run_ (DB constraints tested, see below) |
-| 500 idempotency replays | Identical responses, no new orders | Harness: _Phase 9_ | Reservations: byte-identical replays and one effect per key verified (Phase 5, incl. 200 keys retried after `kill -9`). Checkout and the 500-key harness run: _Phases 7, 9_ |
-| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | Harness: _Phase 9_ | Phase 7 chaos run A: app1 killed mid-burst → all orders settled in 22 s, reserved 0, invariants and money hold. Harness run: _Phase 9_ |
-| Allocation vs greedy | Split-shipment rate strictly below greedy | `python -m benchmarks.allocator_bench` (pure function); harness via API in Phase 9 | Pure function: strictly below on every multi-line scenario except flash-sale 5/8 lines, where both are 100% but shipments per order drop 4.78 → 2.51 and 7.33 → 3.23 (see Phase 3). API run: _Phase 9_ |
-
+| Unit + integration tests | Hard core covered by tests | `docker compose run --rm tests` | **250 passed** (Phase 8/9) + harness checker self-tests 9 passed |
+| 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | `python harness/load.py` then `python harness/check_invariants.py --settled 120` | **PASS**: 5,000 requests at concurrency 200 through nginx, 0 transport errors; all 18 checks pass; sold = 1,200 = every sellable unit, never more |
+| Safety stock / allocation validity | No node below safety stock; no allocation without stock | `check_invariants.py` | **PASS**: the 170 safety units are untouched; every shipment line has stock at its node; sold = shipped per SKU and node |
+| 500 idempotency replays | Identical responses, no new orders | `python harness/replay.py` | **PASS**: 500 / 500 byte-identical (409 × 446, 201 × 46, 402 × 7, 202 × 1), all flagged `Idempotent-Replayed`; orders, reservations, keys, stock and the provider ledger unchanged |
+| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | `python harness/chaos.py` | **PASS**: app1 SIGKILLed at 12.7 s during 5,000 checkouts + 60 abandoned carts; settled 290 s after the kill (driven by the 5-minute hold TTL); reserved 0; all invariants hold |
+| Allocation vs greedy | Split-shipment rate strictly below greedy | `python harness/allocation_bench.py` | **PASS**: 13.2 % vs 75.8 % (500 orders via the API on the same stock); 500 / 500 "optimal" plans confirmed by an independent brute-force search |
 ## Phase 2 — Infrastructure (2026-11-27)
 
 Environment: Windows 11, Docker 28.3.2, Compose v2.38.2, images `postgres:16-alpine` (16.16),
@@ -296,3 +295,70 @@ The script was corrected to compare only application answers; the run was repeat
 - `docker compose up --build -d --wait` built the new images but recreated no containers; the new routes 404'd
   until a second `up`. Workaround used: `docker compose build` then `docker compose up -d --wait`. Recorded for
   Phase 10.
+## Phase 9 — Assessment harness (2026-11-27)
+
+All runs: Windows host, harness in `%USERPROFILE%\.venvs\aptos-p1` (Python 3.13), against `docker compose` on
+localhost, traffic through nginx `:8080`. Raw JSON reports are in `harness/out/` (git-ignored); the numbers
+below are copied from them.
+
+### Harness self-tests
+| Command | Result |
+|---|---|
+| `python -m pytest harness/tests` | **9 passed**: a healthy world passes; each injected corruption is caught by exactly the expected check(s): reserved without a hold; sold without a shipment; shipment on a failed order; CONFIRMED without a charge; wrong charge amount; orphan charge; declined order holding money; unsettled hold (settled mode only) |
+
+### 1. Seed — `python harness/seed.py --reset`
+5 warehouses, 200 stores, 50 SKUs, 10 zones, 2,050 distance rows; 216 stock rows on 41 nodes (36 stores);
+**1,200 sellable units** (24 per SKU; 850 in warehouses), 170 safety units, 1,370 initial. Without `--reset` on a
+non-empty database: refused (exit 2). Two `--reset` runs: identical stock (same MD5 over every stock row).
+
+### 2. Allocation — `python harness/allocation_bench.py` (fresh seed, before any load)
+| | random carts | single-node-possible carts |
+|---|---|---|
+| orders (all fillable) | 250 | 250 |
+| split rate optimal / greedy | 26.4 % / 64.8 % | **0.0 % / 86.8 %** |
+| avg shipments optimal / greedy | 1.26 / 1.85 | 1.00 / 2.18 |
+| avg km optimal / greedy | 468 / 493 | 473 / 572 |
+| "optimal" plans verified by brute force | 250 / 250 | 250 / 250 |
+
+Overall **13.2 % vs 75.8 %**; 0 feasibility problems (quantities ≤ sellable, km from the database, exact
+lines); stock unchanged by the 1,000 preview calls.
+
+### 3. Load — `python harness/load.py` (5,000 checkouts, concurrency 200)
+| Run | confirmed | declined | unknown (202) | out of stock | other HTTP | transport errors | p50 / p95 / max ms | served by |
+|---|---|---|---|---|---|---|---|---|
+| First run | 484 | 89 | 30 | 4,396 | **1 × 502** | 0 | 1,692 / 7,811 / 23,341 | app1 2,669, app2 2,330 |
+| After the keep-alive fix | 465 | 90 | 30 | 4,415 | 0 | 0 | 2,363 / 10,082 / 27,209 | app1 2,500, app2 2,500 |
+
+`check_invariants.py --settled 120` after each run: **all 18 checks PASS**; sold 1,200, reserved 0, available 170
+(= safety stock); orders CONFIRMED 480 / DECLINED 90 / FAILED 15 (second run), money consistent with the
+provider ledger (total held = sum of confirmed orders).
+
+### 4. Replay — `python harness/replay.py` (second run's results)
+5,000 records, 5,000 application answers (none excluded); 500 replayed: **500 identical status and body**, 500
+flagged `Idempotent-Replayed`; status mix 409 × 446, 201 × 46, 402 × 7, 202 × 1 (the 202 still replays as 202
+after recovery settled that order — first answer is permanent). Footprint before = after: orders 585,
+reservations 585, keys 5,000, sold 1,200, reserved 0, provider records 585, provider held 3,403,200.
+
+### 5. Chaos — `python harness/chaos.py` (fresh seed)
+60 abandoned carts (never checked out) + 5,000 checkouts; **app1 SIGKILLed at 12.7 s**; load finished at
+74.6 s; settled at 302.7 s = **290 s after the kill** (the abandoned holds' 5-minute TTL is the long pole);
+reserved 0; all invariants PASS (orders CONFIRMED 481 / DECLINED 96 / FAILED 6). Responses: 473 × 201,
+96 × 402, 14 × 202, 4,416 × 409, **1 × 502** = the request in flight on app1 when it died (nginx cannot re-send a
+POST that reached the dead replica; the client's retry with the same key gets the recovered outcome).
+app2 served 4,838 requests, app1 161 before the kill. app1 restarted afterwards.
+
+### Issue found by the harness and fixed
+- **One 502 in the first load run with no replica failure.** nginx error log: `recv() failed (104: Connection
+  reset by peer) while reading response header from upstream`; the request's idempotency key was never
+  claimed (the request never reached the app). Cause: uvicorn's default keep-alive (5 s) is shorter than
+  nginx's upstream keep-alive (60 s), so nginx occasionally reused a connection uvicorn was closing. Fix:
+  `uvicorn --timeout-keep-alive 75` and an explicit `keepalive_timeout 60s` in the nginx upstream. The rerun had
+  0 non-application responses and an exact 2,500 / 2,500 replica split.
+
+### Performance observation (not a Definition of Done item; recorded for Phase 10)
+p50 ≈ 2 s / p95 ≈ 8–10 s at 200 in flight, ~55–80 req/s overall. Sampled during a 2,000-request run: each
+replica's single event loop at 25–70 % of a core, Postgres 25–50 %, **no lock waits**, 2 of 41 connections
+active, host CPU 54–70 % (it also runs the load generator, VS Code and OneDrive). Little's law fits (200 / ~58
+req/s ≈ 3.4 s mean): latency is queueing on two single-process replicas (~15–25 ms of Python CPU per request),
+not contention. Candidates: more uvicorn workers per replica, fewer round trips per request (e.g. drop the
+per-checkout pool health check), and measuring on a Linux host.

@@ -1,0 +1,4 @@
+# Harness dependencies (host-side; independent of the application image). Python 3.13.
+httpx==0.28.1
+psycopg[binary]==3.2.3
+pytest==8.3.4

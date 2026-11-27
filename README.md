@@ -2,9 +2,10 @@
 
 Aptos Intern Hiring 2027 coding assessment, problem P1.
 
-> **Status:** Phase 8 complete: allocation engine, idempotent reservations with zero oversell, expiry sweeper,
-> persistent payment mock, checkout saga with crash recovery on both replicas, and read endpoints. The
-> load/chaos harness comes next. See `docs/DESIGN.md`.
+> **Status:** Phase 9 complete: the application (allocation engine, idempotent reservations with zero oversell,
+> expiry sweeper, checkout saga with crash recovery on both replicas, read endpoints) and the assessment harness
+> (seed, load, replay, invariants, chaos, allocation benchmark). Every Definition of Done item passes — see
+> `docs/TEST_RESULTS.md`. See `docs/DESIGN.md` for the design.
 
 ## Prerequisites
 
@@ -163,6 +164,37 @@ curl -s "localhost:8090/charges?ref_prefix=order-"                          # le
 
 Settings: `PAYMENT_DECLINE_RATE`, `PAYMENT_TIMEOUT_RATE`, `PAYMENT_TIMEOUT_DELAY_SECONDS` (in `.env`).
 
+## Assessment harness (`harness/`)
+
+Independent of the application code: it drives the system through nginx and verifies results with its own SQL
+against the application and payment databases. Python 3.13 on Windows or Linux, stack running.
+
+```bash
+# once: a virtualenv outside synced folders
+py -3.13 -m venv %USERPROFILE%\.venvs\aptos-p1                  # Linux/macOS: python3.13 -m venv ~/.venvs/aptos-p1
+%USERPROFILE%\.venvs\aptos-p1\Scripts\python -m pip install -r harness\requirements.txt
+# then, from the repo root, with that python:
+python harness/seed.py --reset               # DESTRUCTIVE: wipes orders/stock/ledger, seeds 1,200 sellable units
+python harness/allocation_bench.py           # optimal vs greedy split rate via the API (+ brute-force check)
+python harness/load.py                       # 5,000 checkouts, 200 concurrent -> harness/out/results.jsonl
+python harness/check_invariants.py --settled 120   # wait for sagas, then every invariant (exit 1 on failure)
+python harness/replay.py                     # 500 recorded keys replayed: identical answers, nothing moves
+python harness/seed.py --reset && python harness/chaos.py   # kill -9 app1 mid-load; settle <= 6 min; invariants
+python -m pytest harness/tests               # proves the invariant checker catches injected corruption
+```
+
+| Script | Pass criterion (exit code 0) |
+|---|---|
+| `seed.py` | Dataset written in one transaction (refuses a non-empty database without `--reset`) |
+| `load.py` | Always 0; summary shows 201 / 402 / 202 / 409 / other HTTP / transport errors and p50 / p95 latency |
+| `check_invariants.py` | Stock conservation and safety floor, holds = reserved, shipments = sold, one order per reservation and key, money = provider ledger; with `--settled`: nothing held or mid-saga |
+| `replay.py` | 500 replays byte-identical and flagged `Idempotent-Replayed`; no change to orders, stock or the ledger |
+| `chaos.py` | Settles within 6 minutes of the kill, reserved = 0, every invariant holds |
+| `allocation_bench.py` | Optimal split rate strictly below greedy, every plan feasible, every "optimal" plan equal to brute force |
+
+Reports (JSON) go to `harness/out/` (git-ignored). Override targets with `HARNESS_BASE_URL`,
+`HARNESS_DATABASE_URL`, `HARNESS_PAYMENTS_URL`. Latest results: `docs/TEST_RESULTS.md`, Phase 9.
+
 ## Run the tests
 
 In a container (no local Python needed; the stack must be running):
@@ -188,7 +220,7 @@ cd app
 | `app/benchmarks/` | Allocator speed/quality benchmark: `cd app && python -m benchmarks.allocator_bench` |
 | `app/inventory/migrations/` | Versioned SQL migrations (`NNN_name.sql`), applied by the `migrate` service |
 | `app/tests/` | `unit/` (no Docker needed) and `integration/` (needs the running stack) |
-| `harness/` | Payment mock (more harness tools are added in later phases) — kept separate from the app |
+| `harness/` | Payment mock, seed / load / replay / invariant checker / chaos / allocation benchmark, checker self-tests — kept separate from the app |
 | `nginx/` | Load-balancer image and config |
 | `docs/DESIGN.md` | System design: hard core, data model, consistency model, failure modes |
 | `docs/IMPLEMENTATION_NOTES.md` | Implementation decisions, alternatives considered, deviations |

@@ -369,3 +369,41 @@ to compare optimal and greedy plans on the same stock (§8.6) and to answer "why
 included) on the first run of this phase; the new routes returned 404 until a second `docker compose up -d`
 recreated everything. Reliable sequence used from here on: `docker compose build` then `docker compose up -d
 --wait`. To be addressed in Phase 10.
+
+## Phase 9 — Assessment harness (2026-11-27)
+
+### What was built (`harness/`, separate from the application; Python 3.13; Windows and Linux)
+| File | Role |
+|---|---|
+| `common.py` | URLs from env (`HARNESS_BASE_URL`, `HARNESS_DATABASE_URL`, `HARNESS_PAYMENTS_URL`), output dir, quiet-wait |
+| `seed.py` | Reproducible dataset; `--reset` (explicit, destructive) truncates business tables and the payment ledger; all inserts in one transaction |
+| `load.py` | 5,000 inline checkouts, ≤ 200 concurrent, through nginx, `tok_random`; `results.jsonl` + summary |
+| `replay.py` | 500 random recorded requests with their keys; byte comparison; DB footprint before/after |
+| `check_invariants.py` | 14 SQL checks + 4 money checks against the provider ledger, in one read-only snapshot; `--settled N` |
+| `chaos.py` | Abandoned carts + load + `docker compose kill -s SIGKILL <replica>` + settle (≤ 6 min) + invariants |
+| `allocation_bench.py` | Optimal vs greedy via `POST /allocations/preview`; independent feasibility check and brute-force optimum |
+| `tests/test_check_invariants.py` | Proves the checker catches each kind of corruption (scratch databases) |
+
+### Decisions
+
+| Decision | Alternatives | Why |
+|---|---|---|
+| **Independent of the app code**: HTTP through nginx for actions, own SQL for verification | Import `inventory.*` helpers | A checker that reuses the code under test can share its bugs. The allocation oracle and plan validation are written from scratch over the raw stock table |
+| **Seed straight into the database, one transaction, `--reset` required on non-empty data** | Seed API | DESIGN A15 (no seed API, so "every write takes an Idempotency-Key" stays literally true); one transaction leaves no half-seeded state |
+| **Dataset on a 2-D map; ~70 % of sellable units in warehouses, the rest on 36 stores with safety stock** | Uniform random stock | Makes stock scarce and allocation meaningful: the nearest node per line is often a different store while one farther warehouse holds the whole cart |
+| **Inline checkouts in the load** (`{zone, lines, card_token}`) | Reserve then check out | One request per shopper, exactly the "5,000 concurrent checkouts" of the DoD; the reservation path is still exercised (inline checkout reserves first) and by `chaos.py`'s abandoned carts |
+| **Replay samples only requests that received a stored answer** | Replay any record | Transport errors, 5xx from nginx and the unstored 409s (`STOCK_CONTENDED`, `REQUEST_IN_PROGRESS`) are not answers the app promised to repeat; they are reported separately |
+| **Replay waits for quiet, then compares a DB footprint** (orders, reservations, keys, sold/reserved/available, provider records and money) | Count orders only | Proves the replay moved nothing anywhere, including money |
+| **Checker in one `REPEATABLE READ, READ ONLY` snapshot** | Independent queries | Cross-table checks must not see a saga step half-way |
+| **Chaos kills with `docker compose kill -s SIGKILL`** | `kill -9` inside the container | SIGKILL to PID 1 from inside its own namespace is ignored; compose finds the container by service name |
+| **Allocation set: half random carts, half carts one warehouse can fill alone** | Random only | The second half is the PDF's trap; random alone understates how often greedy splits |
+
+### Application changes made in this phase
+- **uvicorn `--timeout-keep-alive 75` (app Dockerfile) and `keepalive_timeout 60s` in the nginx upstream.** Found
+  by the first load run: one 502 caused by nginx reusing an idle upstream connection that uvicorn (default 5 s
+  keep-alive) was closing. The proxy must close idle connections before the server does. No other change.
+
+### Notes
+- The phase brief arrived truncated after "6. Independent invariant checker"; the remaining scope (checker,
+  chaos, allocation comparison, docs) follows the build guide's Phase 9.
+- Performance (p95 ≈ 8–10 s at 200 in flight) is analysed in TEST_RESULTS Phase 9 and left for Phase 10.

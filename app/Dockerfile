@@ -31,7 +31,10 @@ USER appuser
 EXPOSE 8000
 
 # Exec form: uvicorn is PID 1 and receives SIGTERM directly for a graceful shutdown.
-CMD ["uvicorn", "--factory", "inventory.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "10"]
+# --timeout-keep-alive 75 > nginx's upstream keepalive_timeout (60 s): the proxy always closes an idle
+# connection first. With uvicorn's default (5 s) nginx sometimes sent a request on a connection uvicorn was
+# closing and returned 502 (found by the Phase 9 load run).
+CMD ["uvicorn", "--factory", "inventory.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "10", "--timeout-keep-alive", "75"]
 
 
 FROM deps AS test
