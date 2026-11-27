@@ -1,0 +1,140 @@
+# P1 inventory engine: `docker compose up --build` starts everything.
+#
+# Startup order (enforced by depends_on conditions):
+#   postgres (healthy) -> migrate (exits 0) -> app1 + app2 (healthy) -> nginx
+#   payment-mock starts independently; the replicas do not depend on it (DESIGN §4.3).
+#
+# Credentials below are development-only defaults for a local, throwaway database whose port is bound to
+# 127.0.0.1. Override any of them in a `.env` file (see .env.example); nothing secret is committed.
+
+name: p1-inventory
+
+x-database-url: &database-url postgresql://${POSTGRES_USER:-inventory}:${POSTGRES_PASSWORD:-inventory}@postgres:5432/${POSTGRES_DB:-inventory}
+
+# Settings shared by both replicas. Defaults follow DESIGN §10; override any of them in `.env`.
+x-app-env: &app-env
+  DATABASE_URL: *database-url
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-300}
+  SWEEP_INTERVAL_SECONDS: ${SWEEP_INTERVAL_SECONDS:-1}
+
+# app1, app2 and migrate build the same Dockerfile target. They deliberately do NOT share one `image:` tag:
+# parallel builds exporting the same tag collide. Each gets compose's default name; BuildKit's layer cache
+# makes the duplicate builds nearly free and the resulting images identical.
+x-app: &app
+  build:
+    context: ./app
+    target: runtime
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+  healthcheck:
+    # urlopen raises on any non-2xx (for example 503 "schema_behind_code"), which fails the check.
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+    interval: 5s
+    timeout: 5s
+    retries: 5
+    start_period: 10s
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-inventory}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-inventory}
+      POSTGRES_DB: ${POSTGRES_DB:-inventory}
+    # log_lock_waits: any lock wait longer than deadlock_timeout (1 s) is logged; useful when diagnosing
+    # contention under load.
+    command: ["postgres", "-c", "log_lock_waits=on"]
+    ports:
+      # 55432, not 5432: developer machines often already run a local Postgres on 5432/5433.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  migrate:
+    build:
+      context: ./app
+      target: runtime
+    command: ["python", "-m", "inventory.migrate"]
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  app1:
+    <<: *app
+    environment:
+      <<: *app-env
+      REPLICA_ID: app1
+    ports:
+      - "127.0.0.1:8001:8000"
+
+  app2:
+    <<: *app
+    environment:
+      <<: *app-env
+      REPLICA_ID: app2
+    ports:
+      - "127.0.0.1:8002:8000"
+
+  payment-mock:
+    build: ./harness/payment_mock
+    image: p1-payment-mock:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  nginx:
+    build: ./nginx
+    image: p1-inventory-lb:local
+    restart: unless-stopped
+    ports:
+      - "${LB_HOST_PORT:-8080}:80"
+    depends_on:
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Not started by `docker compose up`. Run with: docker compose run --rm tests
+  tests:
+    profiles: ["test"]
+    build:
+      context: ./app
+      target: test
+    image: p1-inventory-tests:local
+    environment:
+      TEST_DATABASE_URL: *database-url
+      APP1_URL: http://app1:8000
+      APP2_URL: http://app2:8000
+      LB_URL: http://nginx
+    depends_on:
+      nginx:
+        condition: service_healthy
+
+volumes:
+  pgdata:

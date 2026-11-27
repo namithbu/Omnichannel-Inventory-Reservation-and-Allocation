@@ -1,0 +1,104 @@
+"""Runtime configuration, read once from environment variables and validated at startup.
+
+A misconfigured replica fails fast with a clear message instead of failing later on the first request.
+Business settings are added by the phases that use them (Phase 4: reservations, sweeper, allocator limits).
+"""
+from __future__ import annotations
+
+import logging
+import os
+import socket
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+
+
+class ConfigError(ValueError):
+    """Raised when an environment variable is missing or invalid."""
+
+
+def _int(env: Mapping[str, str], name: str, default: int, minimum: int) -> int:
+    raw = env.get(name, "")
+    if raw == "":
+        value = default
+    else:
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
+    if value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _float(env: Mapping[str, str], name: str, default: float, minimum: float) -> float:
+    raw = env.get(name, "")
+    if raw == "":
+        value = default
+    else:
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ConfigError(f"{name} must be a number, got {raw!r}") from None
+    if value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    replica_id: str
+    database_url: str
+    db_pool_min: int
+    db_pool_max: int
+    db_statement_timeout_ms: int
+    log_level: str
+    # Reservations (DESIGN §4.2, §7.2, §7.5, §10)
+    reservation_ttl_s: int = 300
+    reserve_max_attempts: int = 5
+    sweep_interval_s: float = 1.0
+    sweep_batch_size: int = 100
+    alloc_max_shipments: int = 4
+    alloc_budget: int = 100_000
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        env = os.environ if env is None else env
+
+        database_url = env.get("DATABASE_URL", "")
+        if not database_url:
+            raise ConfigError("DATABASE_URL is required")
+
+        pool_min = _int(env, "DB_POOL_MIN", default=2, minimum=1)
+        pool_max = _int(env, "DB_POOL_MAX", default=20, minimum=1)
+        if pool_max < pool_min:
+            raise ConfigError(f"DB_POOL_MAX ({pool_max}) must be >= DB_POOL_MIN ({pool_min})")
+
+        log_level = env.get("LOG_LEVEL", "INFO").upper()
+        if log_level not in LOG_LEVELS:
+            raise ConfigError(f"LOG_LEVEL must be one of {LOG_LEVELS}, got {log_level!r}")
+
+        return cls(
+            replica_id=env.get("REPLICA_ID") or socket.gethostname(),
+            database_url=database_url,
+            db_pool_min=pool_min,
+            db_pool_max=pool_max,
+            db_statement_timeout_ms=_int(env, "DB_STATEMENT_TIMEOUT_MS", default=10_000, minimum=100),
+            log_level=log_level,
+            reservation_ttl_s=_int(env, "RESERVATION_TTL_SECONDS", default=300, minimum=1),
+            reserve_max_attempts=_int(env, "RESERVE_MAX_ATTEMPTS", default=5, minimum=1),
+            sweep_interval_s=_float(env, "SWEEP_INTERVAL_SECONDS", default=1.0, minimum=0.05),
+            sweep_batch_size=_int(env, "SWEEP_BATCH_SIZE", default=100, minimum=1),
+            alloc_max_shipments=_int(env, "ALLOC_MAX_SHIPMENTS", default=4, minimum=1),
+            alloc_budget=_int(env, "ALLOC_BUDGET", default=100_000, minimum=1),
+        )
+
+
+def configure_logging(level: str, replica_id: str) -> None:
+    """One line per event, tagged with the replica, so interleaved logs from both replicas stay readable."""
+    logging.basicConfig(
+        level=level,
+        format=f"%(asctime)s %(levelname)s [{replica_id}] %(name)s: %(message)s",
+        force=True,
+    )

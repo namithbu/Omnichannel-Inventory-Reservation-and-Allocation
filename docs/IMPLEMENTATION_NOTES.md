@@ -11,3 +11,147 @@ A running log, written during the build. One entry per phase: what was built, wh
 
 ## Phase 1 — Design
 - See `DESIGN.md`. Review corrections are listed in `DESIGN.md` §13.
+
+## Phase 2 — Infrastructure skeleton (2026-11-27)
+
+### What was built
+- `docker-compose.yml`: postgres, migrate (one-shot), app1, app2, nginx, payment-mock, tests (profile).
+- `app/inventory/`: `config.py` (validated settings), `db.py` (pool + `run_tx`), `migrate.py` (runner),
+  `health.py` (`GET /healthz`), `main.py` (app factory).
+- `app/inventory/migrations/001_initial_schema.sql`: every table, constraint and index from DESIGN §5.
+- `harness/payment_mock/`: running service with `/healthz`; the provider contract arrives in Phase 6.
+- `nginx/`: load balancer image.
+- Tests: 14 unit, 16 integration (see `TEST_RESULTS.md`).
+
+### Decisions and alternatives
+
+| Decision | Alternatives considered | Why this one |
+|---|---|---|
+| **Migrations in a one-shot `migrate` service**; replicas depend on `service_completed_successfully` | (a) Postgres `docker-entrypoint-initdb.d`: runs only on an empty volume, so it cannot apply later changes. (b) Each replica migrates at startup under an advisory lock: works, but every replica gains schema-changing power, and a failed migration shows up as crash-looping replicas | One process changes the schema, no replica ever serves on a half-built schema, and a failure is visible as one failed container |
+| **Versioned SQL files + `schema_migrations` with SHA-256 checksums + advisory lock** | Alembic; a single `CREATE TABLE IF NOT EXISTS` file | Alembic is a heavy dependency for raw-SQL code. `IF NOT EXISTS` silently ignores changed definitions. Checksums turn "someone edited an applied migration" into a loud error; the lock makes concurrent runs safe (tested with 4 threads) |
+| **Raw SQL with psycopg 3, no ORM** | SQLAlchemy | The locking SQL (conditional updates, `SKIP LOCKED`) must be visible and defensible line by line |
+| **Async pool, autocommit connections, transactions only via `run_tx`** | Sync driver with a thread pool; implicit transactions | One explicit place where transactions begin; nothing can leave a transaction open by accident; deadlock retry lives in one function |
+| **Pool `check=check_connection`** | No check (the default) | Found during verification: after a Postgres restart, each replica returned 503 a few times while the pool discarded dead connections one at a time. With the check, the first request after a restart succeeds |
+| **`application_name` = replica id** | — | `pg_stat_activity` proves both replicas are connected to the same database (asserted in a test) |
+| **`statement_timeout` 10 s** | none | A stuck statement can never hold row locks indefinitely |
+| **`/healthz` checks database + schema version, not the payment provider** | Liveness-only health; including the provider | A replica is only in rotation when it can really serve. A provider outage is a handled business state (DESIGN §4.3); failing health on it would take both replicas down together |
+| **`X-Replica-Id` header on every response** | Only in the health body | Every future test can tell which replica served a request |
+| **nginx config baked into an image (`nginx -t` at build)** | Bind mount | No dependence on host paths (Windows/OneDrive); config errors fail the build, not the deploy |
+| **nginx `resolve` on upstream servers + Docker DNS resolver** | Static upstream | Verified: after `docker kill` + restart of a replica, nginx routes to it again without a reload |
+| **`proxy_next_upstream error timeout`** | Also retry on 502/503 | nginx never re-sends a POST that reached a replica, so failover cannot duplicate a checkout; only undelivered requests fail over |
+| **app1, app2, migrate build the same target without sharing an image tag** | One shared `image:` tag | Found during verification: parallel builds exporting the same tag fail ("already exists"). Separate names, shared layer cache |
+| **Postgres published on 127.0.0.1:55432** | 5432 / 5433 | Found during verification: this machine already runs two local Postgres servers on 5432 and 5433 |
+| **Ports other than nginx bound to 127.0.0.1** | All interfaces | Only the load balancer is meant to be reachable from outside the machine |
+| **Development-only default credentials in compose, overridable via `.env`** | Requiring a `.env` | `docker compose up` works on a fresh clone with no setup step. The database is local, throwaway and bound to localhost; no real secret exists |
+| **Containers run as a non-root user; uvicorn is PID 1 (exec form)** | — | Basic hygiene; SIGTERM reaches uvicorn directly for graceful shutdown |
+| **Business configuration (TTL, timeouts) not added yet** | Add all DESIGN §10 settings now | No unused configuration; each phase adds the settings it uses |
+
+### Observed behaviour worth knowing
+- `docker kill` (SIGKILL) of a replica is treated by Docker as a manual stop: `restart: unless-stopped` does
+  **not** restart it. Recovery in later phases must not rely on the killed replica coming back; the other
+  replica's saga worker handles it (DESIGN H4). Restart manually with `docker compose start app1`.
+- During a Postgres restart, `/healthz` returns 503 (`db: unreachable`) and the replicas stay up; they
+  recover without being restarted.
+- On Windows, `localhost` resolves to `::1` first and a refused connection costs ~2 s. Test defaults use
+  `127.0.0.1` (the local suite went from 112 s to 13 s).
+- Windows PowerShell 5.1 `Set-Content -Encoding utf8` writes a BOM; avoid it for source files.
+
+## Phase 3 — Allocation engine (2026-11-27)
+
+### What was built
+- `app/inventory/allocator.py`: pure functions `allocate` (optimised) and `allocate_greedy` (baseline).
+  Inputs: `{sku: qty}`, `StockLevel(sku, node_id, available, safety_stock)` rows, `{node_id: km}`, and
+  `SearchLimits(max_shipments=4, budget=100_000)`. Output: `Plan` (shipments, total km, quality label,
+  proven shipment lower bound, search stats) or `Unfillable` (per-SKU shortfall). Malformed input raises
+  `InvalidAllocationInput`.
+- `app/tests/unit/allocation_oracle.py`: independent brute-force optimum and plan validator.
+- `app/tests/unit/test_allocator.py` (42 tests) and `test_allocator_properties.py` (4 Hypothesis
+  properties, 600 examples each).
+- `app/benchmarks/allocator_bench.py`: deterministic speed/quality benchmark (not in the runtime image).
+- `hypothesis==6.122.3` added to `requirements-dev.txt`. No infrastructure changes, except that the test
+  image sets `HYPOTHESIS_PROFILE=ci` (no on-disk example database in the read-only `/app`).
+
+### How I validated the Phase 1 design before coding
+I re-derived the K-dominance argument and found it could be made **stronger**: with the tie-break defined
+as the sorted `(km, node_id)` list, swapping a pruned node for an earlier dominator gives a *strictly*
+better key, so the optimum *including the tie-break* never contains a pruned node. The Phase 1 text had
+claimed only "an optimal set survives" and listed "tie-breaks apply among survivors" as a limit; that limit
+no longer exists. This is what lets the property test demand exact equality with brute force.
+
+### Decisions and alternatives
+
+| Decision | Alternatives considered | Why |
+|---|---|---|
+| **Exact search by increasing shipment count** | Greedy set cover (ln L approximation); ILP solver (PuLP/OR-Tools); DP over remaining demand | Shipments dominate the objective, so proving "no k−1 set works" then optimising km within k is the natural shape. ILP is exact but a heavy dependency with unbounded, hard-to-explain run time. DP's state space is ∏(q_i+1) per node and has no clean place for the distance tie-break |
+| **K-dominance pruning before search** | Top-N nearest candidates per line (the guide's suggestion) | Top-N is a heuristic: a far node holding the whole cart (the PDF's W2) can be cut. Dominance pruning is provably safe and has a size bound |
+| **Branch-and-bound inside each level** | Plain `itertools.combinations` | Measured: 8-line scarce carts needed it. Sorting candidates by km makes the distance bound a prefix-sum lookup |
+| **Total-coverage bound added after measuring** | Per-line bound only | Per-line bound is weak when each node holds 1–2 of 8 lines. Adding the total bound cut flash-sale 8-line p50 from 49 ms to 13 ms and p95 from 293 ms to 96 ms; budget hits from 39 to 2 of 300 |
+| **Step budget, not a time limit** | Wall-clock time limit | A time limit makes the answer depend on machine load, which breaks "same cart → same plan" |
+| **Three quality labels + proven lower bound** | One `optimal: bool` | "Optimal shipment count, distance unproven" is a real, useful state; a boolean would either over- or under-claim |
+| **Greedy set cover as fallback** | Reusing the nearest-node baseline | Set cover is much better at few shipments, which is the primary objective |
+| **Allocator computes sellable from `available` and `safety_stock` itself** | Caller passes sellable numbers | Safety-stock behaviour is then unit-testable in one place |
+| **`Unfillable` result instead of an exception** | `raise OutOfStock` | Out of stock is an expected business outcome (→ 409), not an error; malformed input still raises |
+| **Nearest-first quantity fill** | Balanced split; fill from the largest stock | Any fill is equally good for the objective (shipments and km depend only on the node set); nearest-first is deterministic and easy to explain |
+
+### Test methodology
+- **Independent oracle:** enumerates every subset of every node, computes sellable from first principles,
+  applies the objective literally. It shares no code with the allocator (no capping, pruning or B&B).
+- **Properties:** (1) equals the brute-force optimum, including tie-break, for every K from 1 to 4, and is
+  honestly labelled when the optimum needs more than K; (2) never worse than greedy; (3) input order never
+  changes the plan; (4) any budget gives a valid plan whose label and lower bound are truthful.
+- **Every plan in every test** goes through the independent validator: exact quantities, never above
+  sellable stock, no empty or duplicate shipments, km reported correctly.
+- **Mutation check** (one-off, script not committed): three deliberate bugs were injected — pruning with one
+  dominator, a broken tie-break, and ignoring safety stock. The brute-force property caught all three.
+
+### Notes for Phase 4
+- Call `allocate` off the event loop (`asyncio.to_thread`): worst case is ~350 ms of CPU at the default
+  budget.
+- Lock and update stock rows in `Plan.picks()` order, which is already sorted by `(sku, node_id)`.
+- The API must merge duplicate SKU lines before calling the allocator (the input is a mapping).
+
+## Phase 4 — Reservations and expiry sweeper (2026-11-27)
+
+### What was built
+- `inventory/reservations.py`: `reserve()` (reference check → snapshot → allocate in a worker thread →
+  apply in one transaction → re-plan on conflict), `apply_plan()`, `release_stock()` (shared with checkout
+  compensation in Phase 7), outcome types `Reserved / OutOfStock / Contended`.
+- `inventory/sweeper.py`: `sweep_expired()` (one batch, one transaction) and `run_sweeper()` (the loop each
+  replica runs from its lifespan).
+- `inventory/reservations_api.py`: `POST /reservations` and its request/response contract.
+- `main.py`: router, sweeper task (started and cancelled with the app), uniform `VALIDATION_ERROR` body.
+- `config.py`: `RESERVATION_TTL_SECONDS`, `RESERVE_MAX_ATTEMPTS`, `SWEEP_INTERVAL_SECONDS`,
+  `SWEEP_BATCH_SIZE`, `ALLOC_MAX_SHIPMENTS`, `ALLOC_BUDGET` (defaults from DESIGN §10).
+- No schema change: migration 001 already had everything (partial index for the sweeper included).
+
+### Decisions and alternatives
+
+| Decision | Alternatives considered | Why |
+|---|---|---|
+| **Optimistic: plan on an unlocked snapshot, then conditional decrements; re-plan on conflict** | Lock every row of the cart's SKUs (`SELECT … FOR UPDATE`) and plan under the lock | Locking all ~200 rows of a SKU while the allocator runs (up to hundreds of ms) would turn every SKU into a mutex. Optimistic holds row locks only for a few UPDATEs, and correctness comes from the WHERE clause, not from the snapshot |
+| **Conditional `UPDATE … WHERE available - qty >= safety_stock` per pick, in `(sku, node_id)` order** | `SERIALIZABLE`; version columns | Fails only when stock really ran out, never on unrelated concurrent writes; sorted order means two reservations can never deadlock each other |
+| **Allocator in `asyncio.to_thread`** | Call inline | It is CPU-bound (up to ~350 ms); inline would stall every other request on the replica |
+| **Retry up to 5 times, then `409 STOCK_CONTENDED` (Retry-After: 1)** | Retry forever; report `OUT_OF_STOCK` | Bounded latency; and the client learns the truth: stock exists, try again. `OUT_OF_STOCK` is returned only when a fresh snapshot proves the cart cannot be filled |
+| **Unknown SKU / zone → 422 before allocating** | Treat as out of stock | They are client errors; reporting "out of stock" for a typo would be misleading |
+| **Nodes without a distance to the zone are not candidates** (snapshot joins `node_distances`) | Error on missing distance | A node that does not deliver to the zone simply cannot fill that order |
+| **Sweeper: CTE `FOR UPDATE SKIP LOCKED` → `HELD → EXPIRED` → release, in one transaction** | Advisory-lock leader election; a dedicated worker container; lazy expiry on read | Every replica sweeps, no leader to lose; disjoint batches; a crash rolls back the whole batch; "released at most once" falls out of the status CAS |
+| **Release sums quantities per row and locks rows in sorted order first** | Plain `UPDATE … FROM reservation_lines` | `UPDATE … FROM` applies only one joined row per target row (would lose units); sorted locking avoids deadlocks with reservations |
+| **Sweeper drains full batches immediately, backs off exponentially (max 30 s) on errors** | Fixed interval | Expiry catches up quickly after a burst; a database outage cannot crash or spin the loop |
+| **`expires_at` set by the database (`now() + ttl`)** | App clock | Replicas cannot disagree about expiry (A7) |
+| **No `GET /reservations/{id}`** | Add it now for convenience | Read endpoints are Phase 8; tests read the database directly |
+
+### Infrastructure changes made in this phase (and why)
+- **Dockerfile restructured into `deps → runtime` and `deps → test`.** The test stage used to build on the
+  runtime stage, so every code change re-ran the dev-dependency `pip install`; two builds failed on PyPI
+  network blips. Now code changes never trigger a pip install. `PIP_DEFAULT_TIMEOUT=60`, `PIP_RETRIES=10`.
+- **Compose health-check timeout 3 s → 5 s.** Investigated "unhealthy" replicas that answered `/healthz`
+  instantly: the host was at 100% CPU because **OneDrive was syncing the 3,279-file `app/.venv`**
+  (84% of a core continuously), so Docker's health-check `exec` took 5–12 s. Fixed at the cause (the venv
+  now lives outside OneDrive, in `%USERPROFILE%\.venvs\aptos-p1`) and made checks tolerant of brief host load.
+- **Compose `x-app-env` anchor**: the replicas share one environment block (plus `REPLICA_ID`).
+
+### Phase 5+ dependencies noted (not implemented)
+- `POST /reservations` does not yet take an `Idempotency-Key` (Phase 5 wraps it).
+- `release_stock()` is ready for checkout compensation (Phase 7); checkout's `HELD → CHECKING_OUT` guard on
+  `expires_at > now()` (Phase 7) is what makes the sweeper/checkout race safe; the sweeper already touches only
+  `HELD` rows.

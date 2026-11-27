@@ -2,27 +2,123 @@
 
 Aptos Intern Hiring 2027 coding assessment, problem P1.
 
-> **Status:** Phase 0 (setup) and Phase 1 (design) complete. Implementation not started.
+> **Status:** Phase 4 complete: infrastructure, allocation engine, `POST /reservations` with zero-oversell
+> holds, and the expiry sweeper on both replicas. Idempotency keys, checkout and recovery are not
+> implemented yet. See `docs/DESIGN.md` for the agreed design.
+
+## Prerequisites
+
+| Tool | Version used | Notes |
+|---|---|---|
+| Docker Desktop (or Docker Engine) | 28.x | Must be **running** before any command below |
+| Docker Compose | v2.38 | Bundled with Docker Desktop |
+| Python | 3.13 | Optional: only to run tests from the host instead of in a container |
+
+Free host ports needed: **8080** (load balancer), and on `127.0.0.1` only: **8001**, **8002** (replicas),
+**8090** (payment mock), **55432** (Postgres). Override them in a `.env` file if they clash (see
+`.env.example`).
+
+## Start and stop
+
+```bash
+docker compose up --build -d --wait   # build, start, and wait until every service is healthy
+docker compose ps                     # all running services should show (healthy); migrate shows Exited (0)
+docker compose logs -f app1 app2      # follow replica logs
+docker compose down                   # stop; keeps the database volume
+docker compose down -v                # stop and delete the database (fresh start next time)
+```
+
+`docker compose up --build` (without `-d`) also works and keeps logs in the foreground.
+
+## Services
+
+| Service | Port (host) | Role |
+|---|---|---|
+| `postgres` | 127.0.0.1:55432 | PostgreSQL 16: the single source of truth |
+| `migrate` | — | One-shot: applies schema migrations, then exits 0. The replicas start only after it succeeds |
+| `app1`, `app2` | 127.0.0.1:8001, 8002 | Two identical application replicas (FastAPI) |
+| `nginx` | 8080 | Load balancer in front of `app1` and `app2` |
+| `payment-mock` | 127.0.0.1:8090 | Mock payment provider (in `harness/`, not application code) |
+| `tests` | — | Test runner; only started by `docker compose run --rm tests` |
+
+Startup order is enforced by health conditions:
+`postgres (healthy) → migrate (exit 0) → app1 + app2 (healthy) → nginx`.
+
+## Verify it works
+
+```bash
+curl http://localhost:8001/healthz      # {"status":"ok","replica_id":"app1","db":"ok","schema_version":"001",...}
+curl http://localhost:8002/healthz      # same, replica_id "app2"
+curl -i http://localhost:8080/healthz   # through nginx; repeat it and the X-Replica-Id header alternates app1/app2
+```
+
+PowerShell equivalent of the last check:
+```powershell
+1..10 | % { (Invoke-WebRequest http://localhost:8080/healthz -UseBasicParsing).Headers["X-Replica-Id"] } | Group-Object
+```
+
+## Reserve stock
+
+The database starts empty (the harness seeds it in a later phase). With some stock seeded:
+```bash
+curl -s -X POST http://localhost:8080/reservations -H "Content-Type: application/json" \
+  -d '{"zone":"Z1","lines":[{"sku":"A","qty":1},{"sku":"B","qty":2}]}'
+```
+
+| Response | Meaning |
+|---|---|
+| `201` | Held for `RESERVATION_TTL_SECONDS` (default 300). Body: `reservation_id`, `expires_at`, and `allocation` (shipments per node, `total_km`, `quality`: `optimal` / `min_shipments` / `heuristic`) |
+| `409 OUT_OF_STOCK` | Not enough sellable stock (safety stock excluded); `shortfalls` lists missing units per SKU |
+| `409 STOCK_CONTENDED` | Stock exists but every attempt lost a race; retry (`Retry-After: 1`) |
+| `422` | `VALIDATION_ERROR`, `UNKNOWN_SKU` or `UNKNOWN_ZONE` |
+| `503` | Database unavailable |
+
+Expired holds are released automatically by a sweeper running in every replica (no API call needed).
+Reservation settings (set in `.env`): `RESERVATION_TTL_SECONDS`, `SWEEP_INTERVAL_SECONDS`.
+
+## Run the tests
+
+In a container (no local Python needed; the stack must be running):
+```bash
+docker compose run --rm --build tests
+```
+
+From the host (Python 3.13). Keep the virtualenv **outside** any synced folder (OneDrive, Dropbox):
+syncing its thousands of files saturated the CPU on the development machine.
+```bash
+py -3.13 -m venv %USERPROFILE%\.venvs\aptos-p1                 # Linux/macOS: python3.13 -m venv ~/.venvs/aptos-p1
+%USERPROFILE%\.venvs\aptos-p1\Scripts\python -m pip install -r app\requirements-dev.txt
+cd app
+%USERPROFILE%\.venvs\aptos-p1\Scripts\python -m pytest         # all tests (integration needs the stack running)
+%USERPROFILE%\.venvs\aptos-p1\Scripts\python -m pytest -m "not integration"   # unit tests only, no Docker
+```
 
 ## Repository layout
 
 | Path | Purpose |
 |---|---|
-| `app/` | Application service (API, saga, allocator, background workers) — Phase 2+ |
-| `harness/` | Data generator, payment mock, load script, chaos script, invariant checker — kept separate from the app, as the brief requires |
+| `app/inventory/` | Application package: config, database access, migrations, health, `allocator.py` (fewest shipments, then shortest distance), `reservations.py` + `reservations_api.py` (holds), `sweeper.py` (expiry) |
+| `app/benchmarks/` | Allocator speed/quality benchmark: `cd app && python -m benchmarks.allocator_bench` |
+| `app/inventory/migrations/` | Versioned SQL migrations (`NNN_name.sql`), applied by the `migrate` service |
+| `app/tests/` | `unit/` (no Docker needed) and `integration/` (needs the running stack) |
+| `harness/` | Payment mock (more harness tools are added in later phases) — kept separate from the app |
+| `nginx/` | Load-balancer image and config |
 | `docs/DESIGN.md` | System design: hard core, data model, consistency model, failure modes |
-| `docs/IMPLEMENTATION_NOTES.md` | Running log of implementation decisions and deviations from the design |
-| `docs/TEST_RESULTS.md` | Test and harness results |
+| `docs/IMPLEMENTATION_NOTES.md` | Implementation decisions, alternatives considered, deviations |
+| `docs/TEST_RESULTS.md` | Tests and verifications actually run, with results |
 | `docs/evidence/` | Captured harness outputs used as submission evidence |
 
-## How to run
+## Troubleshooting
 
-_To be written in Phase 11. Target: `docker compose up` starts everything._
+| Symptom | Cause and fix |
+|---|---|
+| `ports are not available ... bind` | A host port is taken (often a local Postgres on 5432/5433). Set another port in `.env` |
+| `error during connect ... dockerDesktopLinuxEngine` | Docker Desktop is not running. Start it and wait until it reports "running" |
+| A replica stays `unhealthy` | `curl localhost:8001/healthz` shows the reason: `db: unreachable` or `schema_behind_code` (run `docker compose up migrate`) |
+| `migrate` exits 1 with "modified after it was applied" | An applied migration file was edited. Revert it and put the change in a new numbered file |
+| A replica killed with `docker kill` does not come back | Expected: Docker treats `docker kill` as a manual stop. Run `docker compose start app1` |
+| Containers flip to `unhealthy` while `/healthz` answers instantly | The host CPU is saturated (on the dev machine: OneDrive syncing a virtualenv inside the project). Keep virtualenvs out of synced folders |
 
-## Known limits
+## How to run the full system, known limits, next steps
 
-_To be written in Phase 11. See `docs/DESIGN.md` §11 for what is deliberately out of scope._
-
-## What I would do next with another week
-
-_To be written in Phase 11._
+_Written in Phase 11, once the business features exist. Deliberately out of scope: `docs/DESIGN.md` §11._

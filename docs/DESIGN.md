@@ -178,6 +178,7 @@ while running on two servers at once.
 | A14 | When does the "after 6 minutes" check start? | After the load stops. | Bound proven in §7.8. |
 | A15 | Where does stock come from? | The harness seeds it directly in the database. There is no restock or seed API. | `initial` is a fixed baseline per row. A restock would raise `initial` and `available` together. Because seeding is not an API, "every write takes an Idempotency-Key" applies to every endpoint that exists. |
 | A16 | What can the payment provider do? | The provider (1) deduplicates charges by a client-supplied `payment_ref`, (2) answers a status query by `payment_ref`, and (3) supports a void that refunds a captured charge or, for an unseen ref, records a tombstone that rejects any later charge. Real providers offer the same primitives (idempotency keys, retrieve, cancel/refund). For a timed-out charge, the mock **records the outcome before delaying its reply**: this models "the provider charged but the response was lost". | H2 relies on these three primitives. The harness mock must implement them exactly. |
+| A18 | Which nodes can fill an order for a zone? Is an unknown SKU "out of stock"? | Only nodes with a `node_distances` row for the order's zone deliver there; others are not candidates. An unknown SKU or zone is a client error (`422 UNKNOWN_SKU` / `UNKNOWN_ZONE`), not `409 OUT_OF_STOCK`. | The stock snapshot joins `node_distances`; references are checked before allocating. |
 | A17 | Is `POST /allocations/preview` a write? | No. It reads stock and changes nothing, so it does not take an idempotency key. | The harness can compare optimal and greedy plans on the same stock without side effects. |
 
 ---
@@ -213,6 +214,8 @@ while running on two servers at once.
 - **Stack:** Python 3.13 (the same version in containers and in the local virtualenv), FastAPI, psycopg 3 with raw SQL (the locking SQL must be visible and
   explainable), PostgreSQL 16, nginx. The replicas have no shared memory; they coordinate only through
   Postgres.
+- **Schema changes** are applied by a one-shot `migrate` container (versioned SQL files, checksums, advisory
+  lock) that must exit successfully before either replica starts. Replicas never change the schema.
 - **Why a modular monolith, not microservices.** Reservation, checkout and allocation share one consistency
   boundary (the stock rows). Splitting them across services would turn local transactions into distributed
   ones, with no benefit at this scale.
@@ -525,8 +528,9 @@ Worst case ≈ 301 s, which is under the required 360 s.
 Given cart lines `{sku_i: q_i}`, sellable stock `s(n, i) = available − safety_stock` per node `n`, and
 `km(n)` to the order's zone:
 - choose a node set `S` and quantities `x(n, i) ≤ s(n, i)` with `Σₙ x(n, i) = q_i` for every line;
-- minimise **lexicographically** `( |S| , Σ_{n∈S} km(n) )`;
-- break remaining ties by the sorted list of node IDs, so the result is deterministic.
+- minimise **lexicographically** `( |S| , Σ_{n∈S} km(n) , sorted[(km(n), id(n)) for n ∈ S] )`.
+  The third component is the deterministic tie-break: among equally short plans, prefer the one whose
+  nearest node is nearer (then the next one, and so on), and finally the lower node ID.
 
 A set `S` can supply the cart iff, for every line, `Σ_{n∈S} s(n, i) ≥ q_i`. Given a feasible minimal `S`,
 the quantities are filled nearest-first inside `S`. Every node in a minimum-size `S` receives at least one
@@ -539,7 +543,8 @@ unit; otherwise a smaller set would also have been feasible.
 | Greedy set cover (most lines covered first) | No (≈ ln L approximation) | O(L²·N) | Used as the **fallback** when the search budget runs out |
 | Integer linear programming solver | Yes | unbounded; heavy dependency | Rejected: hard to bound and explain in 24 h |
 | Exhaustive search over node subsets | Yes | C(205, k) explodes at k = 3 | Rejected as-is |
-| **Increasing k + K-dominance pruning + budget** | **Yes, for k ≤ K, within budget** | see §8.4 | **Chosen** |
+| Dynamic programming over remaining demand | Yes | state space = ∏(q_i + 1) per node; large with many lines | Rejected: no natural ordering for the distance tie-break; harder to bound |
+| **Increasing k + K-dominance pruning + branch-and-bound + step budget** | **Yes, for k ≤ K, within budget (and says so when not)** | see §8.4 | **Chosen** |
 
 ### 8.3 The chosen algorithm
 1. **Capped coverage vector** per node: `c(n) = ( min(s(n, i), q_i) )` over the lines. Drop nodes whose
@@ -547,24 +552,45 @@ unit; otherwise a smaller set would also have been feasible.
 2. **K-dominance pruning (K = 4, the maximum shipments searched).** Node `A` dominates `B` if
    `c(A) ≥ c(B)` component-wise and `(km(A), id(A)) < (km(B), id(B))`. **Drop `B` if at least K nodes
    dominate it.**
-   *Why this is safe:* take any optimal set `S` with `|S| ≤ K` that contains `B`. At most `K − 1` of `B`'s
-   dominators can be in `S`, so some dominator `A` is outside `S`. Swapping `B` for `A` keeps every line
-   supplied (capped coverage does not drop) and does not increase distance. So an optimal set always exists
-   among the nodes that survive.
-   *Why only "at least K" dominators:* with a single dominator, a line of quantity 2 that needs two nodes
-   holding 1 unit each could be pruned wrongly. Requiring K dominators handles splits.
-3. **Single shipment:** test every surviving node alone. If any can supply the whole cart, the nearest one
-   wins. This alone solves the PDF example: W2 (40 km) is the only node holding A, B and C.
-4. **k = 2, 3, 4:** enumerate k-subsets of the survivors in a fixed order, test feasibility, keep the best
-   `(Σkm, sorted ids)`. **Stop at the first k that has any feasible set**, because fewer shipments always
-   beats shorter distance.
-5. **Budget:** at most `B = 100,000` subset evaluations. This counts work, not time, so a given input always
-   gives the same output. If the budget runs out at level k **after** a feasible k-set was found, return the
-   best one found (shipment count is still minimal; distance is not proven minimal). If it runs out before
-   any feasible set, or no set of ≤ 4 nodes works, fall back to greedy set cover. Either way the plan is
-   marked `optimal = false`.
-6. **Output:** the plan, plus an explanation (k searched, nodes considered and pruned, budget used). This is
-   enough for the Level 3 "why this node" endpoint if time allows.
+   Dominators are counted among the nodes kept so far (a subset of all dominators, so this prunes no more
+   than the rule allows).
+   *Why this is safe, including the tie-break:* suppose the optimal set `S` (`|S| ≤ K`) contained `B`. At
+   most `K − 1` of `B`'s dominators are in `S`, so some dominator `A` is outside `S`. `S − B + A` still
+   supplies every line (capped coverage does not drop), has the same size, no more km, and a **strictly
+   smaller** tie-break key (a node was replaced by an earlier one). That contradicts `S` being optimal. So
+   the optimum never contains a pruned node, and searching only the survivors returns **exactly** the same
+   plan as searching all nodes. The property tests check this against a brute-force search.
+   *Why "at least K" dominators, not one:* a line of quantity 2 may need two 1-unit nodes; with one
+   dominator the second of them could be pruned wrongly. A test confirms that this "one dominator" mutant
+   is caught.
+3. **Search by increasing k = 1 … K**, stopping at the first k that has any feasible set (fewer shipments
+   always wins). k = 1 alone solves the PDF example: W2 (40 km) is the only node holding A, B and C.
+4. **Inside a level: depth-first branch-and-bound** over the survivors in `(km, id)` order. Sets are
+   visited in lexicographic order, so the first set found with a given km already wins the tie-break.
+   Three bounds cut branches:
+   - *distance:* the cheapest way to add the remaining `r` nodes is the next `r` in km order; if
+     `partial_km + that ≥ best_km`, stop (an equal km would lose the tie-break);
+   - *per-line coverage:* if `r × (best remaining single-node coverage of a line) < missing units of that
+     line`, stop;
+   - *total coverage:* if `r × (best remaining single-node coverage of the whole order) < total missing
+     units`, stop. This one matters for many-line carts, where each node holds only a few lines; it cut p95
+     on the hardest benchmark from 293 ms to 96 ms.
+
+   Each bound only gets worse for later candidates, so failing one ends the whole loop, not just one branch.
+5. **Step budget (default 100,000).** It counts search steps, not time, so a given input always gives the
+   same output. Every plan carries a **quality label** and a proven **lower bound on shipments**:
+
+   | Label | Meaning | When |
+   |---|---|---|
+   | `optimal` | Fewest shipments, then least km, then tie-break: proven | Search finished |
+   | `min_shipments` | Shipment count proven minimal; km is the best found | Budget ran out inside the level holding the answer |
+   | `heuristic` | No optimality claim; the lower bound says how far off it can be | No set of ≤ K nodes works, or the budget ran out before any feasible set; greedy set cover is used |
+6. **Quantities:** inside the chosen set, each line is filled nearest-node-first. Every chosen node gets
+   at least one unit (otherwise a smaller set would have been feasible), and no node ever gives more than
+   its sellable stock (also checked independently in every test).
+7. **Output:** shipments (node, km, lines), total km, quality, lower bound, and search statistics
+   (candidates, pruned, steps, budget exhausted). The statistics are the raw material for the Level 3
+   "why this node" endpoint.
 
 ### 8.4 Complexity
 - Coverage vectors: O(N·L). Pruning: sort by (km, id), then compare each node with the survivors:
@@ -572,8 +598,18 @@ unit; otherwise a smaller set would also have been feasible.
 - **Survivor bound:** nodes with the same capped vector are pruned after the first K, and each component lies
   in `0…q_i`. So `|P| ≤ K · (∏(q_i + 1) − 1)`. Example: 3 lines of quantity 1 gives `|P| ≤ 4 · 7 = 28`, so at
   most C(28,1) + … + C(28,4) ≈ 24,000 subsets in the worst case, each O(L). That is milliseconds.
-- Large carts (many lines or large quantities) make `|P|` grow. The budget caps the work at `B·L` operations,
-  and the fallback still returns a valid plan.
+- Search: worst case `Σ_{k ≤ K} C(|P|, k)` steps, each O(L); in practice the bounds cut most of it, and the
+  budget caps it at 100,000 steps (≈ 350 ms in CPython on the development laptop).
+- **Measured** (205 nodes, 50 SKUs, 300 orders per row; `python -m benchmarks.allocator_bench`; full table in
+  TEST_RESULTS.md):
+
+  | Scenario | p50 / p95 ms | Optimal | Split rate: optimised vs greedy |
+  |---|---|---|---|
+  | normal stock, 3 lines | 1.2 / 1.9 | 300/300 | 0.0% vs 99.7% |
+  | normal stock, 8 lines | 3.0 / 5.4 | 300/300 | 6.7% vs 100% |
+  | flash sale, 5 lines | 2.2 / 7.5 | 300/300 | 100% vs 100% (2.51 vs 4.78 shipments) |
+  | flash sale, 8 lines | 13.2 / 95.8 | 298/300 | 100% vs 100% (3.23 vs 7.33 shipments) |
+  | PDF-style traps | 0.2 / 0.4 | 300/300 | 0.0% vs 98.7% |
 
 ### 8.5 Edge cases and limits
 - **A line larger than any single node's stock** → that line is split; the search naturally needs k ≥ 2.
@@ -586,8 +622,13 @@ unit; otherwise a smaller set would also have been feasible.
   improve an existing reservation.
 - **Limit: optimal per order, not across all orders.** Two concurrent orders are each planned optimally on
   their own; a global joint plan is out of scope.
-- **Limit: tie-breaks apply among the surviving nodes.** Pruning may remove one of two equally good plans;
-  the answer is still optimal and still deterministic.
+- **Limit: the allocator is CPU-bound Python.** Typical carts take 1–5 ms; a scarce 8-line cart can take up
+  to the budget (~350 ms). It runs **before** the reservation transaction, so it never holds row locks.
+  Phase 4 must run it off the event loop (a worker thread) so one hard cart cannot stall a replica's other
+  requests.
+- **Limit: shorter distance is sacrificed for fewer shipments, by design.** The benchmark shows optimised
+  plans travel more km on average than greedy (for example 117 vs 33 km for 3-line carts) because one
+  farther node replaces several near ones. That is the objective the problem statement sets.
 
 ### 8.6 How allocation quality is measured
 - **Split-shipment rate** = orders planned with more than one shipment ÷ orders that can be filled.
@@ -633,7 +674,7 @@ All writes require an `Idempotency-Key` header; a missing key → `400`. Amounts
 
 | Method & path | Success | Errors |
 |---|---|---|
-| `POST /reservations` `{zone, lines:[{sku,qty}]}` | `201 {reservation_id, expires_at, plan}` | `409 OUT_OF_STOCK`, `409 STOCK_CONTENDED`, `400`, `422` |
+| `POST /reservations` `{zone, lines:[{sku,qty}]}` (1–50 lines, qty 1–1000, duplicate SKUs merged) | `201 {reservation_id, status, zone, expires_at, lines, allocation:{shipments, shipment_count, total_km, quality, min_shipments_lower_bound}}` | `409 OUT_OF_STOCK {shortfalls}`, `409 STOCK_CONTENDED` (Retry-After), `422 VALIDATION_ERROR / UNKNOWN_SKU / UNKNOWN_ZONE`, `503` |
 | `POST /checkout` `{reservation_id}` or `{zone, lines}`, plus `card_token` | `201 CONFIRMED {order_id, shipments}` | `402 PAYMENT_DECLINED`, `202 PAYMENT_UNKNOWN {order_id}`, `409 OUT_OF_STOCK`, `409 RESERVATION_NOT_ACTIVE`, `409 REQUEST_IN_PROGRESS` (with `Retry-After`), `422` |
 | `GET /orders/{id}` | `200 {status, shipments, events}` | `404` |
 | `GET /reservations/{id}` | `200` | `404` |
@@ -731,3 +772,6 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Seeding is not an API (A15); preview is read-only and exempt from idempotency keys (A17) | Keeps "every write takes an Idempotency-Key" literally true |
 | 2026-11-27 | Python 3.13 everywhere (§4.1) | Same version on the host (installed) and in containers |
 | 2026-11-27 | Header pointed at the wrong section for the change log | Internal consistency |
+| 2026-11-27 | Phase 2: schema migrations run in a one-shot `migrate` container before the replicas start (§4.1) | Exactly one process changes the schema; replicas never serve on a half-built schema. Details in IMPLEMENTATION_NOTES |
+| 2026-11-27 | Phase 3: tie-break defined as the sorted `(km, id)` list (§8.1); plain subset enumeration replaced by branch-and-bound with distance and two coverage bounds (§8.3); quality labels `optimal / min_shipments / heuristic` plus a proven shipment lower bound replace the single `optimal` flag | With this tie-break, pruning provably preserves the exact winner, so tests can demand equality with brute force. Branch-and-bound was needed for 8-line scarce carts (measured). The three labels say precisely what is and is not proven |
+| 2026-11-27 | Phase 4: assumption A18 (zone eligibility; unknown SKU/zone are 422); reservation API contract detailed (§10) | Implementation needed an explicit answer; no design decision changed |

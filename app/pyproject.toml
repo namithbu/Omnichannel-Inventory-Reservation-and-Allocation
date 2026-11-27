@@ -1,0 +1,13 @@
+[project]
+name = "p1-inventory"
+version = "0.1.0"
+description = "Omnichannel inventory reservation and allocation engine (Aptos P1)"
+requires-python = ">=3.13"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+markers = [
+    "integration: needs the running docker compose stack (database, replicas, load balancer)",
+]

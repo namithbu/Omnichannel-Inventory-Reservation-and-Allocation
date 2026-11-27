@@ -1,13 +1,156 @@
 # Test and harness results
 
-_Filled in from Phase 3 onwards. Each entry records the command, the date, and the result. Raw outputs
-are stored in `docs/evidence/`._
+Every entry below was actually executed. Raw outputs of harness runs are stored in `docs/evidence/`.
+
+## Definition of Done tracking
 
 | Check | Definition of Done item | Command | Result |
 |---|---|---|---|
-| Unit + integration tests | Hard core covered by tests | _TBD_ | _not run_ |
-| 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | _TBD_ | _not run_ |
-| Safety stock / allocation validity | No node below safety stock; no allocation without stock | _TBD_ | _not run_ |
-| 500 idempotency replays | Identical responses, no new orders | _TBD_ | _not run_ |
-| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | _TBD_ | _not run_ |
-| Allocation vs greedy | Split-shipment rate strictly below greedy | _TBD_ | _not run_ |
+| Unit + integration tests | Hard core covered by tests | `docker compose run --rm tests` | 76 passed: infrastructure (Phase 2) + allocator (Phase 3) |
+| 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | _Phase 9_ | _not run_ |
+| Safety stock / allocation validity | No node below safety stock; no allocation without stock | _Phase 9_ | _not run_ (DB constraints tested, see below) |
+| 500 idempotency replays | Identical responses, no new orders | _Phase 9_ | _not run_ |
+| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | _Phase 9_ | _not run_ |
+| Allocation vs greedy | Split-shipment rate strictly below greedy | `python -m benchmarks.allocator_bench` (pure function); harness via API in Phase 9 | Pure function: strictly below on every multi-line scenario except flash-sale 5/8 lines, where both are 100% but shipments per order drop 4.78 → 2.51 and 7.33 → 3.23 (see Phase 3). API run: _Phase 9_ |
+
+## Phase 2 — Infrastructure (2026-11-27)
+
+Environment: Windows 11, Docker 28.3.2, Compose v2.38.2, images `postgres:16-alpine` (16.16),
+`python:3.13-slim` (3.13.18 in container), `nginx:1.28-alpine`. Host Python 3.13 for local runs.
+
+### Automated tests — 30 passed
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm tests` | **30 passed** in 6.7 s, no warnings |
+| `cd app && .venv\Scripts\python -m pytest` (host, Python 3.13) | **30 passed** in 13.2 s |
+
+| Suite | Tests | What they prove |
+|---|---|---|
+| `unit/test_config.py` | 6 | Defaults; missing/invalid variables fail fast with the variable's name |
+| `unit/test_run_tx.py` | 4 | Deadlock and serialization failures are retried; gives up after N attempts; other errors (e.g. CHECK violation) are never retried |
+| `unit/test_migration_files.py` | 4 | Migration numbering has no gaps; bad names, duplicate versions rejected; checksum tracks content |
+| `integration/test_migrations.py` | 11 | Fresh DB gets all 12 tables; second run is a no-op; **4 concurrent runs apply each migration exactly once**; editing an applied migration is refused; DB rejects broken conservation (insert and update), safety-stock consumption, negative reserved, two orders for one reservation, and a finished idempotency key without a response |
+| `integration/test_infrastructure.py` | 5 | Each replica healthy and identifies itself; both on the same database and schema; nginx reaches both; `pg_stat_activity` shows connections from both `app1` and `app2` |
+
+### Manual verifications
+
+| # | Verification | Command(s) | Observed result |
+|---|---|---|---|
+| 1 | All containers start | `docker compose up -d --wait` | Exit 0; postgres, app1, app2, nginx, payment-mock `healthy`; migrate `Exited (0)` |
+| 2 | Postgres healthy before dependants | compose `depends_on` conditions + migrate log | migrate ran only after postgres healthy; replicas created after migrate exited 0 |
+| 3 | Same database for both replicas | `/healthz` on 8001 and 8002 | Both: `database: inventory`, `schema_version: 001` |
+| 4–5 | nginx reaches both replicas | 10 × `GET :8080/healthz`, group by `X-Replica-Id` | app1 5, app2 5 |
+| 6 | Initialisation is repeatable | `docker compose down` then `up -d --wait` | migrate log: `applied this run: none`; all healthy |
+| 7a | Postgres restart | `docker compose restart postgres` | During restart replicas answer 503 (`db: unreachable`), stay up. After the pool-check fix: first 3 health checks per replica after restart all 200, no warnings logged |
+| 7b | Replica SIGKILL | `docker kill --signal=KILL p1-inventory-app1-1`, then 10 × `GET :8080/healthz` | 10/10 answered 200 by app2, no errors. app1 `exited (137)`, not auto-restarted (Docker treats kill as manual stop) |
+| 7c | Replica returns | `docker compose start app1`, then 20 × `GET :8080/healthz` | app1 healthy in ~6 s; nginx split app1 9 / app2 11 with no reload |
+| 8 | Documented commands work | README commands above | As listed in this table |
+| 9 | No secrets committed | regex scan for `password/secret/token/api_key` assignments over staged files | Only the documented dev-only default (`inventory`) in `docker-compose.yml` and `.env.example`; `.env` is git-ignored |
+| 10 | Logs are diagnosable | `docker compose logs app2` | One line per event, tagged `[app2]`; database outage logged as `health check: database unreachable (OperationalError)` |
+
+### Issues found and fixed during Phase 2
+1. Parallel builds sharing one image tag failed (`image ... already exists`) → separate image names per service.
+2. Host port 5433 already used by a local Postgres → Postgres published on 55432.
+3. After a Postgres restart, first requests failed while dead pooled connections were discarded → pool `check`.
+4. pytest cache warning (read-only `/app` in the test image) → cache disabled in the container.
+5. Local test run took 112 s (`localhost` → `::1` first on Windows) → defaults use `127.0.0.1`; 13 s.
+
+### Outstanding
+- None for Phase 2.
+
+## Phase 3 — Allocation engine (2026-11-27)
+
+### Automated tests — 76 passed (46 new)
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm --build tests` | **76 passed** in 14.2 s, no warnings |
+| `cd app && .venv\Scripts\python -m pytest` (host, Python 3.13) | **76 passed** in 19.5 s |
+
+| Suite | Tests | What they prove |
+|---|---|---|
+| `unit/test_allocator.py` | 42 | PDF example (W2 alone; greedy uses W1+S7); greedy 3 shipments vs optimal 2; single node; multi-line distributions; fewer shipments beats shorter distance; PDF safety-stock example and boundaries; unfillable with per-SKU shortfalls; line split across nodes with nearest-first fill; equal-km tie-breaks (lexicographic km, then node ID); 1,000 identical runs; input-order independence; zero km; irrelevant nodes need no distance; 11 invalid-input cases; invalid limits; > K shipments labelled `heuristic` with lower bound K+1; tiny budget never claims `optimal`; budget exhausted inside the answer's level gives `min_shipments` with the proven count; pruning statistics |
+| `unit/test_allocator_properties.py` | 4 × 600 examples | Equal to an independent brute-force optimum (count, km and node set, i.e. including the tie-break) for K = 1..4, with honest labels beyond K; never worse than greedy; input order irrelevant; any budget gives a valid plan with truthful label and lower bound |
+
+Every plan produced in these tests also passes an independent validator: exact quantities, never above
+sellable stock (available − safety), no empty or duplicate shipments, correct km.
+
+### Mutation check (do the tests catch real bugs?)
+Three deliberate bugs injected one at a time; the brute-force property test was run against each.
+
+| Injected bug | Caught? | Failure reported |
+|---|---|---|
+| Prune with 1 dominator instead of K | Yes | Plan differs from brute-force optimum |
+| Tie-break broken (later equal-km set overwrites) | Yes | Node set differs from brute-force optimum |
+| Safety stock ignored | Yes | "N2 ships 1 x S0 but only 0 sellable" |
+
+### Performance (`cd app && .venv\Scripts\python -m benchmarks.allocator_bench`)
+Host: Windows 11 laptop, CPython 3.13, single thread. Network: 5 warehouses + 200 stores, 50 SKUs, 10 zones;
+300 orders per row; fixed seeds. Default limits (K = 4, budget 100,000 steps).
+
+| Scenario | Lines | Candidates avg | Pruned avg | Steps avg / max | ms p50 / p95 / max | Quality (opt / min_ship / heur) | Split rate opt vs greedy | Shipments opt vs greedy | km opt vs greedy |
+|---|---|---|---|---|---|---|---|---|---|
+| normal | 1 | 27 | 22 | 1 / 6 | 0.81 / 1.18 / 1.85 | 300 / 0 / 0 | 0.0% vs 0.0% | 1.00 vs 1.00 | 12 vs 12 |
+| normal | 3 | 65 | 43 | 17 / 30 | 1.17 / 1.85 / 2.66 | 300 / 0 / 0 | 0.0% vs 99.7% | 1.00 vs 2.87 | 117 vs 33 |
+| normal | 5 | 94 | 56 | 32 / 335 | 1.92 / 3.63 / 10.34 | 300 / 0 / 0 | 0.7% vs 100.0% | 1.01 vs 4.59 | 151 vs 55 |
+| normal | 8 | 127 | 64 | 114 / 2345 | 2.98 / 5.44 / 10.64 | 300 / 0 / 0 | 6.7% vs 100.0% | 1.07 vs 6.93 | 176 vs 85 |
+| flash_sale | 1 | 16 | 11 | 1 / 6 | 0.53 / 0.88 / 1.39 | 300 / 0 / 0 | 0.0% vs 0.0% | 1.00 vs 1.00 | 16 vs 16 |
+| flash_sale | 3 | 45 | 28 | 47 / 201 | 0.83 / 1.16 / 1.85 | 300 / 0 / 0 | 80.7% vs 100.0% | 1.84 vs 2.94 | 107 vs 51 |
+| flash_sale | 5 | 68 | 38 | 501 / 5617 | 2.21 / 7.48 / 19.87 | 300 / 0 / 0 | 100.0% vs 100.0% | 2.51 vs 4.78 | 204 vs 88 |
+| flash_sale | 8 | 97 | 47 | 6787 / 100000 | 13.19 / 95.78 / 348.29 | 298 / 1 / 1 | 100.0% vs 100.0% | 3.23 vs 7.33 | 294 vs 132 |
+| traps (PDF pattern) | 2–5 | 26 | 11 | 10 / 25 | 0.24 / 0.37 / 0.58 | 300 / 0 / 0 | 0.0% vs 98.7% | 1.00 vs 3.27 | 98 vs 29 |
+
+Reading the table:
+- Shipments per order are always lower than greedy's; the split-*rate* only cannot drop where scarce stock
+  makes a single shipment impossible for every order (flash sale, 5 and 8 lines).
+- km is higher than greedy by design: the objective puts fewer shipments first.
+- Before the total-coverage bound was added, flash_sale 8 lines measured p50 49.0 ms, p95 293.2 ms, max
+  463.4 ms, with 39 of 300 orders hitting the budget (261 / 33 / 6). After: 13.2 / 95.8 / 348.3 ms, 2 of 300.
+- 2 of 2,700 orders were not proven optimal; both are labelled as such (1 `min_shipments`, 1 `heuristic`).
+
+### Outstanding
+- Allocation vs greedy through the API on the harness set: Phase 9.
+
+## Phase 4 — Reservations and expiry sweeper (2026-11-27)
+
+### Automated tests — 120 passed (44 new)
+
+| Command | Result |
+|---|---|
+| `docker compose run --rm tests` | **118 passed** in 39.9 s (before the 2 config tests were added) |
+| Same three Phase 4 files, repeated 3× in the container (flakiness check) | 42 passed, 42 passed, 42 passed |
+| `cd app && %USERPROFILE%\.venvs\aptos-p1\Scripts\python -m pytest` (Windows host) | **118 passed**; then `tests/unit/test_config.py` 8 passed after adding 2 tests → 120 total |
+| Final full run: see the end of this section | |
+
+| Suite | Tests | What they prove (real Postgres, no mocks unless stated) |
+|---|---|---|
+| `integration/test_reservation_service.py` | 14 | Multi-SKU hold lands on exactly the planned rows; expiry = DB time + TTL; line split across nodes; heuristic plans are still reserved (Phase 3 contract); out-of-stock changes nothing; safety stock never reserved (stops exactly at the floor); node not serving the zone unused; unknown SKU/zone rejected; **a conflict on the 2nd pick rolls back the 1st**; stale snapshot is re-planned on fresh data (monkeypatched snapshot); **retry exhaustion → `Contended`, every attempt's writes rolled back** (monkeypatched apply); **40-way last-unit race: exactly 1 winner**; 100 concurrent multi-SKU buyers over 3 nodes never oversell; unreachable DB raises |
+| `integration/test_expiry.py` | 8 | Expired hold marked `EXPIRED` and stock returned (PDF: 7/3 → 10/0); unexpired untouched; **60 holds on one row released in one batch** (aggregation trap); batches bounded and drain (10, 10, 5, 0); **8 concurrent sweepers over 200 due holds: counts sum to exactly 200, stock exactly initial**; reservations and sweeps interleaved on the same rows keep every invariant; **sweeper survives a DB outage and resumes**; holds survive an application restart |
+| `integration/test_reservation_api.py` | 20 | PDF example via nginx → W2, full response contract, `expires_at` ≈ +5 min; duplicate lines merged; 409 with shortfalls (safety stock respected); 13 invalid requests → 422 with the right code and no state change; malformed JSON → 422; **50-way last-unit race split across app1/app2: exactly one 201, 49 × 409 OUT_OF_STOCK, both replicas served**; 120 requests on 40 units over 4 nodes never oversell; **replica sweepers release an expired hold with no API call** |
+| `unit/test_config.py` | +2 | New settings default to DESIGN §10 values and are validated |
+
+The service and expiry tests run on a **fresh, migrated database per test**, so the replicas' background
+sweepers cannot interfere with exact counts. The API tests use the shared database with uniquely prefixed data.
+`World.assert_invariants()` checks I1–I4, including *reserved = sum of lines of active reservations*.
+
+### Manual verifications on the running stack
+
+| # | Verification | Observed |
+|---|---|---|
+| 1 | PDF example via `POST :8080/reservations` | 201 from app2; whole cart held at W2 (40 km, `optimal`); stock rows W2 9/1 each, W1/S7 untouched |
+| 2 | Expiry with no API call (`expires_at` moved into the past in SQL) | Within ~1 s app2 logged `expired 1 reservation(s)`; W2 back to 10/0 |
+| 3 | **`kill -9` of app1 during a 400-request burst** through nginx | 134 × 201, 266 × 409, **0 transport errors** (app2 served 380); invariants held (233 reserved = active lines); after forced expiry the surviving replica alone released all 134 → stock 260/260 |
+| 4 | **Postgres restart** while both sweepers run | app2 logged `expiry sweep failed (PoolTimeout …); retrying in 2.0s`; after restart, a past-due hold inserted in SQL was expired by app1 and stock returned (10/0) |
+| 5 | Replica restart | `docker compose start app1` → healthy; its sweeper participated immediately (item 4) |
+
+### Issue found and fixed
+- **Replicas reported unhealthy after the integration run, while `/healthz` answered instantly.** Cause: host
+  CPU at 100%, OneDrive continuously syncing the in-project virtualenv; Docker's health-check `exec` took
+  5–12 s against a 3 s timeout. Fix: virtualenv moved outside OneDrive; health-check timeout 5 s. After the
+  fix, the full suite plus 3 repeats ran with all services staying healthy.
+- Dev-dependency `pip install` re-ran on every code change and twice failed on PyPI blips → Dockerfile split
+  into `deps → runtime` / `deps → test`.
+
+### Outstanding
+- Idempotency keys on `POST /reservations`: Phase 5.
