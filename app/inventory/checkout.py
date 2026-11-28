@@ -277,12 +277,13 @@ async def _event(conn: AsyncConnection, order_id: uuid.UUID, from_status: str | 
         (order_id, from_status, to_status, actor, Jsonb(detail) if detail else None))
 
 
-async def _release_reservation(conn: AsyncConnection, reservation_id: uuid.UUID) -> None:
+async def _mark_released(conn: AsyncConnection, reservation_id: uuid.UUID) -> None:
+    """Reservation CHECKING_OUT -> RELEASED. The caller returns its stock with release_stock() as the LAST
+    statement of the transaction (hot stock rows are locked last; see reservations.take_stock)."""
     cur = await conn.execute("UPDATE reservations SET status = 'RELEASED', updated_at = now() "
                              "WHERE reservation_id = %s AND status = 'CHECKING_OUT'", (reservation_id,))
     if cur.rowcount != 1:
         raise RuntimeError(f"reservation {reservation_id} was not CHECKING_OUT while its order was active")
-    await release_stock(conn, [reservation_id])
     tx_event(log, "reservation.transition", "reservation CHECKING_OUT -> RELEASED (stock returned)",
              reservation_id=reservation_id, **{"from": "CHECKING_OUT", "to": "RELEASED"})
 
@@ -327,13 +328,7 @@ async def confirm(conn: AsyncConnection, order_id: uuid.UUID, actor: str, claim:
     lines = await cur.fetchall()
 
     by_node: dict[tuple[int, str], list[tuple[str, int]]] = defaultdict(list)
-    for sku, node_id, qty, km in lines:                       # (sku, node_id) order = global stock lock order
-        cur = await conn.execute(
-            "UPDATE stock SET reserved = reserved - %(q)s, sold = sold + %(q)s "
-            "WHERE sku = %(sku)s AND node_id = %(node)s AND reserved >= %(q)s",
-            {"q": qty, "sku": sku, "node": node_id})
-        if cur.rowcount != 1:
-            raise RuntimeError(f"held units missing for ({sku}, {node_id})")
+    for sku, node_id, qty, km in lines:
         by_node[(km, node_id)].append((sku, qty))
 
     shipments = []
@@ -349,16 +344,28 @@ async def confirm(conn: AsyncConnection, order_id: uuid.UUID, actor: str, claim:
     tx_event(log, "order.allocated", f"order allocated to {len(shipments)} shipment(s); reservation CONSUMED",
              order_id=order_id, reservation_id=o["reservation_id"], actor=actor,
              shipments=[{"node_id": s["node_id"], "units": sum(x["qty"] for x in s["lines"])} for s in shipments])
-    return await _store(conn, claim, order_id, 201, {**_order_ref(order_id, "CONFIRMED", o), "shipments": shipments})
+    response = await _store(conn, claim, order_id, 201,
+                            {**_order_ref(order_id, "CONFIRMED", o), "shipments": shipments})
+    # Last statements before COMMIT: held units become sold. Hot stock rows are locked only from here to COMMIT.
+    for sku, node_id, qty, _ in lines:                        # (sku, node_id) order = global stock lock order
+        cur = await conn.execute(
+            "UPDATE stock SET reserved = reserved - %(q)s, sold = sold + %(q)s "
+            "WHERE sku = %(sku)s AND node_id = %(node)s AND reserved >= %(q)s",
+            {"q": qty, "sku": sku, "node": node_id})
+        if cur.rowcount != 1:
+            raise RuntimeError(f"held units missing for ({sku}, {node_id})")
+    return response
 
 
 async def decline(conn: AsyncConnection, order_id: uuid.UUID, allowed: tuple[str, ...], actor: str,
                   claim: Claim | None) -> ApiResponse:
     """Provider declined: undo exactly what was done (release the held units); no allocation is made."""
     o = await _transition(conn, order_id, allowed, "PAYMENT_DECLINED", actor, reason="declined by provider")
-    await _release_reservation(conn, o["reservation_id"])
-    return await _store(conn, claim, order_id, 402, {"error": "PAYMENT_DECLINED",
-                                                     **_order_ref(order_id, "PAYMENT_DECLINED", o)})
+    await _mark_released(conn, o["reservation_id"])
+    response = await _store(conn, claim, order_id, 402, {"error": "PAYMENT_DECLINED",
+                                                         **_order_ref(order_id, "PAYMENT_DECLINED", o)})
+    await release_stock(conn, [o["reservation_id"]])          # last: stock rows locked only until COMMIT
+    return response
 
 
 async def mark_unknown(conn: AsyncConnection, order_id: uuid.UUID, actor: str, claim: Claim) -> ApiResponse:
@@ -379,8 +386,9 @@ async def begin_voiding(conn: AsyncConnection, order_id: uuid.UUID, actor: str, 
     """The order will not be confirmed: release its stock now and make 'not charged' final with a void
     (tombstone, or refund if a late charge landed). The final answer for the key is decided here."""
     o = await _transition(conn, order_id, ("PAYMENT_UNKNOWN",), "VOIDING", actor, reason=reason)
-    await _release_reservation(conn, o["reservation_id"])
+    await _mark_released(conn, o["reservation_id"])
     await _store(conn, None, order_id, 402, {"error": "PAYMENT_FAILED", **_order_ref(order_id, "PAYMENT_FAILED", o)})
+    await release_stock(conn, [o["reservation_id"]])          # last: stock rows locked only until COMMIT
 
 
 async def finish_void(conn: AsyncConnection, order_id: uuid.UUID, actor: str) -> None:

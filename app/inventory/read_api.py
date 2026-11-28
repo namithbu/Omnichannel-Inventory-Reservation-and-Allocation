@@ -21,7 +21,7 @@ from fastapi.responses import Response
 from psycopg import AsyncConnection
 from pydantic import BaseModel, ConfigDict, Field
 
-from inventory.allocator import Plan, SearchLimits, allocate, allocate_greedy
+from inventory.allocator import Explanation, Plan, SearchLimits, allocate, allocate_greedy, explain
 from inventory.db import read_snapshot
 from inventory.reservations import UnknownSkus, UnknownZone, check_references, load_snapshot
 from inventory.reservations_api import MAX_LINES, MAX_QTY, LineIn, dumps, merge_lines, plan_body
@@ -197,6 +197,43 @@ class PreviewIn(BaseModel):
     zone: str = Field(min_length=1, max_length=64)
     lines: list[LineIn] = Field(min_length=1, max_length=MAX_LINES)
     strategy: Literal["optimal", "greedy"] = "optimal"
+
+
+class ExplainIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    zone: str = Field(min_length=1, max_length=64)
+    lines: list[LineIn] = Field(min_length=1, max_length=MAX_LINES)
+
+
+@router.post("/allocations/explain")
+async def explain_allocation(body: ExplainIn, request: Request) -> Response:
+    """Level 3 "why this node": the plan the allocator would choose for this cart on CURRENT stock, and for the
+    chosen nodes and the nearest alternatives, what the best plan using each of them would cost. Read-only."""
+    pool, s = request.app.state.pool, request.app.state.settings
+    lines = merge_lines(body.lines)
+    if any(q > MAX_QTY for q in lines.values()):
+        return _json(422, {"error": "VALIDATION_ERROR", "detail": f"merged qty per sku must be <= {MAX_QTY}"})
+    try:
+        await check_references(pool, body.zone, list(lines))
+    except UnknownSkus as exc:
+        return _json(422, {"error": "UNKNOWN_SKU", "skus": list(exc.skus)})
+    except UnknownZone as exc:
+        return _json(422, {"error": "UNKNOWN_ZONE", "zone": exc.zone})
+    stock, distances = await load_snapshot(pool, body.zone, list(lines))
+    result = await asyncio.to_thread(explain, lines, stock, distances,
+                                     SearchLimits(s.alloc_max_shipments, s.alloc_budget))
+    if not isinstance(result, Explanation):
+        return _json(200, {"fillable": False,
+                           "shortfalls": [{"sku": sku, "missing": m} for sku, m in result.shortfalls]})
+    return _json(200, {
+        "fillable": True,
+        "plan": plan_body(result.plan),
+        "nodes": [{"node_id": v.node_id, "km": v.km, "verdict": v.verdict,
+                   "can_supply": [{"sku": sku, "qty": q} for sku, q in v.supplies],
+                   "best_plan_with_this_node": {"shipments": v.best_plan_with_node[0],
+                                                "total_km": v.best_plan_with_node[1]},
+                   "reason": v.reason} for v in result.candidates],
+    })
 
 
 @router.post("/allocations/preview")

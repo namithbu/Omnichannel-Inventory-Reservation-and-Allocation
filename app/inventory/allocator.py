@@ -201,6 +201,79 @@ def allocate_greedy(
 
 
 # ---------------------------------------------------------------------------------------------------------
+# Explanation ("why this node?")
+# ---------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class NodeVerdict:
+    node_id: str
+    km: int
+    supplies: tuple[tuple[str, int], ...]     # (sku, units it can contribute to THIS order), sellable only
+    verdict: str                               # "chosen" | "not_chosen"
+    best_plan_with_node: tuple[int, int]       # (shipments, total km) of the best plan that uses this node
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class Explanation:
+    plan: Plan
+    candidates: tuple[NodeVerdict, ...]        # chosen nodes first, then the nearest other candidates
+
+
+def explain(
+    lines: Mapping[str, int],
+    stock: Iterable[StockLevel],
+    distances: Mapping[str, int],
+    limits: SearchLimits = SearchLimits(),
+    max_alternatives: int = 8,
+) -> Explanation | Unfillable:
+    """Why the allocator chose its nodes, and what each nearby alternative would have cost.
+
+    For a candidate node n, the best plan that MUST use n is exactly: n (contributing everything it can) plus the
+    best plan for the remaining demand from the other nodes. (A plan containing n is feasible iff the other nodes
+    cover what n cannot; n's own shipment and km are fixed, so minimising the rest minimises the whole.) So each
+    verdict compares a real, optimal alternative with the chosen plan — not a heuristic guess.
+    """
+    stock = list(stock)
+    result = allocate(lines, stock, distances, limits)
+    if isinstance(result, Unfillable):
+        return result
+    plan = result
+    problem = _Problem.build(lines, stock, distances)
+    chosen = set(plan.node_ids)
+    others = [c for c in problem.candidates if c.node_id not in chosen][:max_alternatives]
+    ordered = [c for c in problem.candidates if c.node_id in chosen] + others
+
+    verdicts = []
+    for c in ordered:
+        supplies = tuple((sku, cap) for sku, cap in zip(problem.skus, c.capped) if cap)
+        residual = {sku: q - cap for sku, q, cap in zip(problem.skus, problem.demand, c.capped) if q - cap > 0}
+        if residual:
+            rest = allocate(residual, [s for s in stock if s.node_id != c.node_id], distances, limits)
+            # Cannot be Unfillable: the whole order is fillable and c covers the difference.
+            with_node = (1 + rest.shipment_count, c.km + rest.total_km)
+        else:
+            with_node = (1, c.km)
+        verdicts.append(NodeVerdict(c.node_id, c.km, supplies, "chosen" if c.node_id in chosen else "not_chosen",
+                                    with_node, _reason(c, supplies, with_node, plan, chosen)))
+    return Explanation(plan, tuple(verdicts))
+
+
+def _reason(c: _Candidate, supplies, with_node: tuple[int, int], plan: Plan, chosen: set[str]) -> str:
+    what = ", ".join(f"{q} x {sku}" for sku, q in supplies)
+    if c.node_id in chosen:
+        return (f"chosen: supplies {what}; the plan needs {plan.shipment_count} shipment(s), "
+                f"{plan.total_km} km, which is the minimum ({plan.quality.value})")
+    shipments, km = with_node
+    if shipments > plan.shipment_count:
+        return (f"not chosen: it can supply {what}, but any plan using it needs {shipments} shipments "
+                f"instead of {plan.shipment_count}")
+    if km > plan.total_km:
+        return f"not chosen: the best plan using it also needs {shipments} shipment(s) but {km - plan.total_km} km more"
+    return "not chosen: an equally good plan exists; the deterministic tie-break (nearer nodes, then node id) preferred the chosen one"
+
+
+# ---------------------------------------------------------------------------------------------------------
 # Internals
 # ---------------------------------------------------------------------------------------------------------
 

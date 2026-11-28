@@ -6,7 +6,9 @@ Aptos Intern Hiring 2027 coding assessment, problem P1.
 > error contract, validated configuration. Phase 9: the application (allocation engine, idempotent reservations with zero oversell,
 > expiry sweeper, checkout saga with crash recovery on both replicas, read endpoints) and the assessment harness
 > (seed, load, replay, invariants, chaos, allocation benchmark). Every Definition of Done item passes — see
-> `docs/TEST_RESULTS.md`. See `docs/DESIGN.md` for the design.
+> `docs/TEST_RESULTS.md`. Design document (2 pages): `docs/DESIGN_BRIEF.md`; full reference: `docs/DESIGN.md`.
+> Level 3: the allocation explanation API (`POST /allocations/explain`). Panel walkthrough, known limits and
+> next steps are at the end of this file.
 
 ## Prerequisites
 
@@ -265,7 +267,8 @@ cd app
 | `app/tests/` | `unit/` (no Docker needed) and `integration/` (needs the running stack) |
 | `harness/` | Payment mock, seed / load / replay / invariant checker / chaos / allocation benchmark, checker self-tests — kept separate from the app |
 | `nginx/` | Load-balancer image and config |
-| `docs/DESIGN.md` | System design: hard core, data model, consistency model, failure modes |
+| `docs/DESIGN_BRIEF.md` | **The 2-page design document:** assumptions, components, data model, consistency model, failure modes, what was left out |
+| `docs/DESIGN.md` | Full design reference behind the brief (proofs, state machines, all failure scenarios) |
 | `docs/IMPLEMENTATION_NOTES.md` | Implementation decisions, alternatives considered, deviations |
 | `docs/TEST_RESULTS.md` | Tests and verifications actually run, with results |
 | `docs/evidence/` | Captured harness outputs used as submission evidence |
@@ -283,6 +286,56 @@ cd app
 | `docker compose run --rm tests` runs old tests | The `tests` image is behind a profile; rebuild it with `docker compose run --rm --build tests` |
 | Containers flip to `unhealthy` while `/healthz` answers instantly | The host CPU is saturated (on the dev machine: OneDrive syncing a virtualenv inside the project). Keep virtualenvs out of synced folders |
 
-## How to run the full system, known limits, next steps
+## How to run the full system (panel walkthrough)
 
-_Written in Phase 11, once the business features exist. Deliberately out of scope: `docs/DESIGN.md` §11._
+```bash
+docker compose up --build -d --wait          # postgres, migrate (one-shot), app1, app2, nginx :8080, payment mock :8090
+python harness/seed.py --reset               # 5 warehouses, 200 stores, 50 SKUs, 10 zones, 1,200 sellable units
+python harness/allocation_bench.py           # prints the GREEDY baseline split rate next to ours
+python harness/seed.py --reset
+python harness/load.py                       # 5,000 concurrent checkouts across both replicas
+python harness/check_invariants.py --settled 120   # sold + reserved + available = initial, safety floor, money
+python harness/replay.py                     # 500 random keys replayed: identical responses, no new orders
+python harness/seed.py --reset && python harness/chaos.py   # SIGKILLs app1 mid-load, waits for reserved = 0
+```
+
+To kill a replica by hand during any run: `docker compose kill -s SIGKILL app1` (bring it back with
+`docker compose start app1`). The other replica's recovery worker takes over app1's sagas when their 10 s
+leases expire, and the expiry sweeper on either replica returns abandoned holds after 5 minutes.
+
+Two read-only endpoints show the allocator's reasoning (neither holds stock):
+```bash
+curl -s -X POST localhost:8080/allocations/preview -H "Content-Type: application/json" \
+  -d '{"zone":"Z1","lines":[{"sku":"A","qty":1},{"sku":"B","qty":1}],"strategy":"greedy"}'
+curl -s -X POST localhost:8080/allocations/explain -H "Content-Type: application/json" \
+  -d '{"zone":"Z1","lines":[{"sku":"A","qty":1},{"sku":"B","qty":1}]}'
+```
+`/allocations/explain` ("why this node") returns the chosen plan and, for each chosen node and the nearest
+alternatives, what it can supply, the best plan that uses it (shipments, total km) and a one-line reason, e.g.
+`"not chosen: any plan using W1 needs 2 shipments instead of 1"`. Every verdict is checked against brute force
+in `app/tests/unit/test_allocator_explain.py`.
+
+## Known limits
+
+| Limit | Effect | Why it is acceptable here |
+|---|---|---|
+| Hot SKU: one (SKU, node) row takes one lock at a time | Measured ~140 holds/s on a single hot row on the dev laptop (`python harness/hot_sku_bench.py`). Moving the stock update to the end of each transaction gave no gain beyond run-to-run noise (137 → 141/s), so I do **not** claim Level 3 hot-SKU handling | Correct under any load; the cap only matters for one SKU selling hundreds of units per second at one node |
+| PostgreSQL is a single instance | If it is down, the API returns 503 and workers pause; nothing is half-applied | HA Postgres is an infrastructure concern beyond the scope of the exercise |
+| Allocation is planned at reservation time | Checkout ships exactly the units held; it does not re-optimise if better stock appears within the 5-minute hold | Means allocation can never fail after the card is charged |
+| Exact search up to 4 shipments and 100,000 steps | Larger or pathological carts get a `min_shipments` or `heuristic` plan, labelled as such in the response | Measured p50 0.2–3 ms for normal carts; 2 of 2,700 benchmark orders were not proven optimal, and both say so (`docs/TEST_RESULTS.md`, Phase 3) |
+| Payment status is reconciled by polling | Unknown payments are queried every second until settled or voided after 60 s | The mock has no webhooks; polling is enough |
+| No cancel-reservation endpoint, no restock, no auth, no idempotency-key cleanup job | Abandoned holds return after the TTL; `initial` is fixed; the keys table grows | Not required by the problem; see `docs/DESIGN.md` §11 |
+
+## What I would do next with another week
+
+1. **Hot-SKU throughput with a measured gain:** split a hot (SKU, node) row into N sub-counters (buckets) that
+   are each conditionally decremented, with `available` reported as the sum. Benchmark it with
+   `harness/hot_sku_bench.py` against today's ~140 holds/s, and extend the invariant checker to the buckets.
+2. **Group commit for hot rows:** batch concurrent single-row holds inside one replica into one transaction, so
+   that one lock acquisition and one WAL flush serve many requests.
+3. **Postgres high availability:** a streaming replica with automatic failover, plus a chaos test that kills the
+   primary.
+4. **Operational hygiene:** an idempotency-key cleanup job (24 h retention), Prometheus metrics (holds/s,
+   saga lag, unknown-payment age), and alerts on `VOIDING` orders older than a few minutes.
+5. **Allocation:** re-plan at checkout when the hold's plan is worse than a plan on current stock, and add real
+   coordinates or carrier cost instead of the zone distance table.

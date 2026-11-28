@@ -195,6 +195,44 @@ def test_preview_unfillable_and_errors(service_urls, shared_world):
     assert bad.status_code == 422 and bad.json()["error"] == "VALIDATION_ERROR"
 
 
+# --- explanation ("why this node", Level 3) ------------------------------------------------------------------------------
+
+def test_explain_says_why_w2_and_not_the_nearer_nodes_without_writing_anything(service_urls, shared_world):
+    w = shared_world.seed([("A", "W1", 10), ("B", "W1", 10), ("C", "S7", 10), ("A", "W2", 10), ("B", "W2", 10),
+                           ("C", "W2", 10)], km={"W1": 10, "S7": 5, "W2": 40})
+    before = fingerprint(w)
+    r = httpx.post(f"{service_urls['lb']}/allocations/explain",
+                   json={"zone": w.zone, "lines": [{"sku": w.sku(s), "qty": 1} for s in "ABC"]}, timeout=30)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    nodes = {n["node_id"]: n for n in body["nodes"]}
+    assert body["fillable"] is True and [s["node_id"] for s in body["plan"]["shipments"]] == [w.node("W2")]
+    assert nodes[w.node("W2")]["verdict"] == "chosen"
+    assert nodes[w.node("W2")]["best_plan_with_this_node"] == {"shipments": 1, "total_km": 40}
+    w1 = nodes[w.node("W1")]
+    assert (w1["verdict"], w1["best_plan_with_this_node"]) == ("not_chosen", {"shipments": 2, "total_km": 15})
+    assert "needs 2 shipments instead of 1" in w1["reason"]
+    assert nodes[w.node("S7")]["can_supply"] == [{"sku": w.sku("C"), "qty": 1}]
+    assert fingerprint(w) == before                                  # read-only: nothing held, nothing written
+
+
+def test_explain_respects_safety_stock_and_reports_errors(service_urls, shared_world):
+    w = shared_world.seed([("A", "S7", 3, 2), ("A", "W1", 5)], km={"S7": 5, "W1": 20})
+    url = f"{service_urls['lb']}/allocations/explain"
+    body = httpx.post(url, json={"zone": w.zone, "lines": [{"sku": w.sku("A"), "qty": 2}]}, timeout=30).json()
+    s7 = next(n for n in body["nodes"] if n["node_id"] == w.node("S7"))
+    assert [s["node_id"] for s in body["plan"]["shipments"]] == [w.node("W1")]
+    assert s7["can_supply"] == [{"sku": w.sku("A"), "qty": 1}] and s7["verdict"] == "not_chosen"
+    short = httpx.post(url, json={"zone": w.zone, "lines": [{"sku": w.sku("A"), "qty": 9}]}, timeout=30).json()
+    assert short == {"fillable": False, "shortfalls": [{"sku": w.sku("A"), "missing": 3}]}
+    assert httpx.post(url, json={"zone": w.zone, "lines": [{"sku": w.sku("Z"), "qty": 1}]},
+                      timeout=30).json()["error"] == "UNKNOWN_SKU"
+    assert httpx.post(url, json={"zone": "no-such-zone", "lines": [{"sku": w.sku("A"), "qty": 1}]},
+                      timeout=30).json()["error"] == "UNKNOWN_ZONE"
+    bad = httpx.post(url, json={"zone": w.zone, "lines": []}, timeout=30)
+    assert bad.status_code == 422 and bad.json()["error"] == "VALIDATION_ERROR"
+
+
 # --- safety and concurrency ---------------------------------------------------------------------------------------------
 
 def test_reads_write_nothing_and_leak_nothing(service_urls, shared_world):

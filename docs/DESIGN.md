@@ -2,6 +2,9 @@
 
 > Status: Phase 1 design (written before any code). Every later phase implements this document; if the
 > implementation has to deviate, this document is updated first and the change is recorded in §13.
+>
+> **The 1–2 page design document requested by the brief is [`DESIGN_BRIEF.md`](DESIGN_BRIEF.md).** This file
+> is the full reference behind it (every section number cited in code comments points here).
 
 ---
 
@@ -249,8 +252,9 @@ while running on two servers at once.
    - **Timeout or error** → CAS to `PAYMENT_UNKNOWN`, lease released so the worker picks it up, response `202`
      stored.
 4. **Allocate and confirm (one transaction, in the global lock order of §7.1):** CAS order `PAID → CONFIRMED`,
-   then reservation `CHECKING_OUT → CONSUMED`, then `reserved → sold` for each held line in sorted
-   `(sku, node_id)` order, then one shipment per node, then response `201` stored.
+   then reservation `CHECKING_OUT → CONSUMED`, then one shipment per node, then response `201` stored, and
+   **last** `reserved → sold` for each held line in sorted `(sku, node_id)` order (stock rows are locked only
+   from there to COMMIT; the order → reservation → stock lock order is unchanged).
 
 **Background (every replica, every second)**
 - **Sweeper:** expires `HELD` reservations whose `expires_at < now()` and returns their stock (§7.5).
@@ -810,6 +814,8 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Phase 3: tie-break defined as the sorted `(km, id)` list (§8.1); plain subset enumeration replaced by branch-and-bound with distance and two coverage bounds (§8.3); quality labels `optimal / min_shipments / heuristic` plus a proven shipment lower bound replace the single `optimal` flag | With this tie-break, pruning provably preserves the exact winner, so tests can demand equality with brute force. Branch-and-bound was needed for 8-line scarce carts (measured). The three labels say precisely what is and is not proven |
 | 2026-11-27 | Phase 4: assumption A18 (zone eligibility; unknown SKU/zone are 422); reservation API contract detailed (§10) | Implementation needed an explicit answer; no design decision changed |
 | 2026-11-27 | Phase 5: §7.3 items 5–10 (request identity; only decisive outcomes stored, transient ones release the claim; lost owner defers to new owner; verbatim storage via migration 002; token-compared takeover; replay after expiry) | The Phase 1 text did not say which outcomes become permanent or what a superseded owner returns; storing "retry" permanently would trap clients, and jsonb would break byte-identical replays |
+| 2026-11-28 | Level 3 "why this node" API: `POST /allocations/explain` (read-only); for each chosen node and the nearest alternatives, the best plan that uses it and why it was or was not chosen | The §12.3 plan kept only the plan's explanation field; there was time to build the real item, and every verdict is checked against brute force |
+| 2026-11-28 | Stock rows are updated as the LAST statements of reserve, confirm, decline and void transactions (§4.2); `release_stock` locks with `FOR NO KEY UPDATE` | Shortens hot-row lock hold time. Measured with `harness/hot_sku_bench.py`: 137 → 141 holds/s, within noise, so hot-SKU handling stays in §11 (not claimed) |
 | 2026-11-27 | Phase 6: payment mock persists in its own `payments` database; outcome per ref is a deterministic function of the ref (or a forced test token); void is one atomic upsert; details added to A16 and the component diagram | Restarts must not lose payment state; a retry must never re-roll an outcome; charge/void races must never leave money taken |
 | 2026-11-27 | Phase 7: checkout saga and recovery worker implemented as in §4.2/§6.2/H2/H4. Changes: duplicates of a key whose order is still being recovered get `409 REQUEST_IN_PROGRESS` instead of a stored `202` (§7.3); the final `402 PAYMENT_FAILED` is stored when the order enters `VOIDING` (the outcome is decided there); migration 003 indexes `idempotency_keys(order_id)` | A client that never received an answer should get the real outcome on retry, not a frozen "unknown"; the worker stores responses by order id |
 | 2026-11-27 | Phase 8: read endpoints and preview contracts detailed (§10); reads use a read-only repeatable-read snapshot | A response combining reservation, order and shipments must not mix states from before and after a saga step; read-only makes accidental writes impossible |

@@ -161,13 +161,13 @@ def test_retry_exhaustion_returns_contended_and_changes_nothing(world, monkeypat
     world.seed([("A", "N1", 5)], km={"N1": 1})
     attempts = Counter()
 
-    async def always_conflict(conn, zone, plan, ttl_s):
-        attempts["n"] += 1
-        await conn.execute("INSERT INTO reservations (zone_id, status, expires_at) VALUES (%s, 'HELD', now())",
-                           (zone,))   # a write that must be rolled back with the failed attempt
+    async def always_conflict(conn, plan):
+        attempts["n"] += 1   # runs after insert_reservation: the reservation row must roll back with the attempt
+        await conn.execute("UPDATE stock SET available = available - 1, reserved = reserved + 1 "
+                           "WHERE sku = %s AND node_id = %s", (world.sku("A"), world.node("N1")))
         raise StockConflict(world.sku("A"), world.node("N1"))
 
-    monkeypatch.setattr(reservations, "apply_plan", always_conflict)
+    monkeypatch.setattr(reservations, "take_stock", always_conflict)
     outcome = do_reserve(world, {"A": 1}, max_attempts=4)
     assert outcome == Contended(4) and attempts["n"] == 4
     assert world.statuses() == {}                       # every attempt rolled back

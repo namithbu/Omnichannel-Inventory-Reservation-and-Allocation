@@ -110,10 +110,11 @@ async def reserve(
         plan = result
 
         async def hold(conn: AsyncConnection, plan: Plan = plan, attempt: int = attempt) -> Reserved:
-            reservation_id, expires_at = await apply_plan(conn, zone, plan, ttl_s)
+            reservation_id, expires_at = await insert_reservation(conn, zone, plan, ttl_s)
             reserved = Reserved(reservation_id, expires_at, plan, attempt)
             if on_hold is not None:
-                await on_hold(conn, reserved)
+                await on_hold(conn, reserved)     # idempotency response / order rows: no stock-row locks yet
+            await take_stock(conn, plan)          # hot rows locked last, released at COMMIT right after
             return reserved
 
         try:
@@ -169,6 +170,14 @@ async def load_snapshot(pool: AsyncConnectionPool, zone: str, skus: list[str]
 
 async def apply_plan(conn: AsyncConnection, zone: str, plan: Plan, ttl_s: int) -> tuple[uuid.UUID, datetime]:
     """Insert a HELD reservation and hold every pick. Must run inside a transaction (raises on conflict)."""
+    reservation_id, expires_at = await insert_reservation(conn, zone, plan, ttl_s)
+    await take_stock(conn, plan)
+    return reservation_id, expires_at
+
+
+async def insert_reservation(conn: AsyncConnection, zone: str, plan: Plan, ttl_s: int) -> tuple[uuid.UUID, datetime]:
+    """Write the reservation and its lines. Takes NO lock that blocks another buyer: the lines' foreign-key check
+    takes FOR KEY SHARE on the stock rows, which only conflicts with key changes and deletes (none happen)."""
     cur = await conn.execute(
         """
         INSERT INTO reservations (zone_id, status, expires_at)
@@ -178,20 +187,7 @@ async def apply_plan(conn: AsyncConnection, zone: str, plan: Plan, ttl_s: int) -
         (zone, ttl_s),
     )
     reservation_id, expires_at = await cur.fetchone()
-
-    picks = plan.picks()   # sorted by (sku, node_id): the global lock order for stock rows
-    for sku, node_id, qty in picks:
-        cur = await conn.execute(
-            """
-            UPDATE stock
-               SET available = available - %(qty)s, reserved = reserved + %(qty)s
-             WHERE sku = %(sku)s AND node_id = %(node)s AND available - %(qty)s >= safety_stock
-            """,
-            {"qty": qty, "sku": sku, "node": node_id},
-        )
-        if cur.rowcount != 1:
-            raise StockConflict(sku, node_id)
-
+    picks = plan.picks()
     async with conn.cursor() as cur:
         await cur.executemany(
             "INSERT INTO reservation_lines (reservation_id, sku, node_id, qty) VALUES (%s, %s, %s, %s)",
@@ -202,6 +198,26 @@ async def apply_plan(conn: AsyncConnection, zone: str, plan: Plan, ttl_s: int) -
              units=sum(q for _, _, q in picks), shipments=plan.shipment_count, quality=plan.quality.value,
              expires_at=expires_at)
     return reservation_id, expires_at
+
+
+async def take_stock(conn: AsyncConnection, plan: Plan) -> None:
+    """The conditional decrements that actually hold the units (raises StockConflict if one no longer fits).
+
+    Hot-SKU handling: callers run this as the LAST statements before COMMIT. The row lock on a hot (sku, node) row
+    is then held for one round trip plus the commit, instead of across every later statement of the transaction.
+    Correctness is unchanged: the same conditional UPDATE decides, and any failure rolls the whole transaction back.
+    """
+    for sku, node_id, qty in plan.picks():   # sorted by (sku, node_id): the global lock order for stock rows
+        cur = await conn.execute(
+            """
+            UPDATE stock
+               SET available = available - %(qty)s, reserved = reserved + %(qty)s
+             WHERE sku = %(sku)s AND node_id = %(node)s AND available - %(qty)s >= safety_stock
+            """,
+            {"qty": qty, "sku": sku, "node": node_id},
+        )
+        if cur.rowcount != 1:
+            raise StockConflict(sku, node_id)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -228,7 +244,7 @@ async def release_stock(conn: AsyncConnection, reservation_ids: Sequence[uuid.UU
         SELECT 1 FROM stock s
          WHERE (s.sku, s.node_id) IN (SELECT sku, node_id FROM reservation_lines WHERE reservation_id = ANY(%s))
          ORDER BY s.sku, s.node_id
-           FOR UPDATE
+           FOR NO KEY UPDATE
         """,
         (ids,),
     )
