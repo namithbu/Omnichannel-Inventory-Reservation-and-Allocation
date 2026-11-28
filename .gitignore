@@ -28,7 +28,7 @@ htmlcov/
 !.env.example
 .claude/settings.local.json
 
-# --- Harness run outputs (curated summaries go to docs/evidence/) ---
+# --- Harness run outputs (rewritten on every run; results are summarised in docs/TEST_RESULTS.md) ---
 harness/out/
 *.jsonl
 *.log

@@ -4,9 +4,8 @@
 > implementation since: every deviation found while building was applied here and recorded in the change log
 > (§13). Where a passage records the original plan, it says so. §12 is the historical delivery plan.
 >
-> **The 1–2 page design document requested by the brief is [`DESIGN_BRIEF.md`](DESIGN_BRIEF.md).** This file
-> is the full reference behind it (section numbers cited in code comments point here). Endpoint details are
-> in [`API.md`](API.md); how each part was built is in [`IMPLEMENTATION_NOTES.md`](IMPLEMENTATION_NOTES.md).
+> Section numbers cited in code comments point here. The API contract is §10; test and harness results are in
+> [`TEST_RESULTS.md`](TEST_RESULTS.md).
 
 ---
 
@@ -761,9 +760,10 @@ unit; otherwise a smaller set would also have been feasible.
 
 ## 10. API contract
 
-The complete, implementation-checked reference, with real example responses, is **[`API.md`](API.md)**.
+Checked against the route code. Interactive request schemas: Swagger UI at `http://localhost:8080/docs`.
 Configuration (every variable, its default, and whether `docker-compose.yml` passes it through) is in the
-README, section 6. The contract in brief:
+README, section 6. Base URL `http://localhost:8080` (nginx); every response carries `X-Replica-Id` and
+`X-Request-Id`. There is no authentication (assessment system).
 
 | Method & path | Purpose | Idempotency key |
 |---|---|---|
@@ -781,6 +781,25 @@ Rules that hold for every write:
 - Only decisive outcomes are stored (§7.3).
 - Errors are `{"error": CODE, ...}`. Infrastructure failures are `503 DATABASE_UNAVAILABLE / DATABASE_CONFLICT`
   (retry with the same key); a fired constraint is `500 INTEGRITY_VIOLATION`.
+
+**Responses per endpoint** (bodies are JSON; amounts are integer minor units):
+
+| Endpoint | Success | Errors (stored for replay = S) |
+|---|---|---|
+| `POST /reservations` `{zone, lines:[{sku, qty}]}` (1–50 lines, qty 1–1000, duplicate SKUs merged) | `201 {reservation_id, status:"HELD", zone, expires_at, lines, allocation:{shipments:[{node_id, km, lines}], shipment_count, total_km, quality, min_shipments_lower_bound}}` (S) | `409 OUT_OF_STOCK {shortfalls:[{sku, missing}]}` (S); `409 STOCK_CONTENDED {attempts}` + `Retry-After`; `422 UNKNOWN_SKU {skus}` / `UNKNOWN_ZONE {zone}` (S); `422 VALIDATION_ERROR`; key errors as above; `503` |
+| `POST /checkout` `{reservation_id, card_token}` or `{zone, lines, card_token}` | `201 {order_id, status:"CONFIRMED", reservation_id, payment_ref, amount_minor, shipments}` (S); `202 {…, status:"PAYMENT_UNKNOWN"}` (S): stock held, recovery settles it | `402 PAYMENT_DECLINED` (S); `402 PAYMENT_FAILED` (S, stored by recovery); `404 RESERVATION_NOT_FOUND`; `409 RESERVATION_NOT_ACTIVE {reservation_status, expired}`; inline: `409 OUT_OF_STOCK` / `STOCK_CONTENDED`, `422 UNKNOWN_SKU / UNKNOWN_ZONE`; `422 VALIDATION_ERROR` (e.g. both modes given); key errors; `503` |
+| `GET /reservations/{id}` | `200 {reservation_id, status, checkoutable, zone, created_at, updated_at, expires_at, lines, allocation:[{sku, node_id, qty, km}], order:{order_id, status}\|null}` | `404 RESERVATION_NOT_FOUND`, `422` (not a UUID), `503` |
+| `GET /orders/{id}` | `200 {order_id, status, final, reservation_id, amount_minor, payment:{payment_ref, state, unknown_since}, failure_reason, created_at, updated_at, shipments, history:[{from, to, by, at}]}` | `404 ORDER_NOT_FOUND`, `422`, `503` |
+| `GET /stock/{sku}` | `200 {sku, totals, nodes:[{node_id, kind, initial, available, reserved, sold, safety_stock, sellable, on_hand}]}` | `404 SKU_NOT_FOUND`, `503` |
+| `POST /allocations/preview` `{zone, lines, strategy:"optimal"\|"greedy"}` | `200 {strategy, fillable:true, plan, explanation:{search, candidate_nodes, pruned_nodes, search_steps, budget_exhausted}}` or `{strategy, fillable:false, shortfalls}` | `422 UNKNOWN_SKU / UNKNOWN_ZONE / VALIDATION_ERROR`, `503` |
+| `POST /allocations/explain` `{zone, lines}` | `200 {fillable:true, plan, nodes:[{node_id, km, verdict:"chosen"\|"not_chosen", can_supply, best_plan_with_this_node:{shipments, total_km}, reason}]}` or `{fillable:false, shortfalls}` | as preview |
+| `GET /healthz` | `200 {status:"ok", db:"ok", replica_id, expected_schema, database, schema_version, pool:{…}}` | `503 {status:"unavailable", db, reason: unreachable / schema_not_migrated / schema_behind_code}` |
+
+`quality` is `optimal` / `min_shipments` / `heuristic` (§8.3). `payment.state` is `pending`, `unknown`, `charged`,
+`declined`, `voiding` or `voided`. `history[].by` is the process that made the step, e.g. `app2:9-a761e8/recovery`.
+Payment-mock test tokens: `tok_ok`, `tok_decline`, `tok_timeout_charged` (charged, reply delayed 5 s),
+`tok_timeout_notcharged` (nothing recorded, 504 after 5 s); any other token gives 15 % decline / 5 % timeout,
+decided by a hash of `payment_ref`.
 
 Tests set short TTLs, leases and deadlines through the configuration variables.
 
@@ -804,7 +823,7 @@ Tests set short TTLs, leases and deadlines through the configuration variables.
 ## 12. Implementation plan (historical: as written in Phase 1)
 
 > Kept as the record of how the work was planned. Every phase below was delivered (Phases 2–11); what changed
-> along the way is in §13 and in `IMPLEMENTATION_NOTES.md`. Item 1 of §12.3 was not dropped: the explanation
+> along the way is in §13. Item 1 of §12.3 was not dropped: the explanation
 > endpoint was built (§8.3 step 8).
 
 ### 12.1 Order of work and dependencies
@@ -864,12 +883,12 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Seeding is not an API (A15); preview is read-only and exempt from idempotency keys (A17) | Keeps "every write takes an Idempotency-Key" literally true |
 | 2026-11-27 | Python 3.13 everywhere (§4.1) | Same version on the host (installed) and in containers |
 | 2026-11-27 | Header pointed at the wrong section for the change log | Internal consistency |
-| 2026-11-27 | Phase 2: schema migrations run in a one-shot `migrate` container before the replicas start (§4.1) | Exactly one process changes the schema; replicas never serve on a half-built schema. Details in IMPLEMENTATION_NOTES |
+| 2026-11-27 | Phase 2: schema migrations run in a one-shot `migrate` container before the replicas start (§4.1) | Exactly one process changes the schema; replicas never serve on a half-built schema |
 | 2026-11-27 | Phase 3: tie-break defined as the sorted `(km, id)` list (§8.1); plain subset enumeration replaced by branch-and-bound with distance and two coverage bounds (§8.3); quality labels `optimal / min_shipments / heuristic` plus a proven shipment lower bound replace the single `optimal` flag | With this tie-break, pruning provably preserves the exact winner, so tests can demand equality with brute force. Branch-and-bound was needed for 8-line scarce carts (measured). The three labels say precisely what is and is not proven |
 | 2026-11-27 | Phase 4: assumption A18 (zone eligibility; unknown SKU/zone are 422); reservation API contract detailed (§10) | Implementation needed an explicit answer; no design decision changed |
 | 2026-11-27 | Phase 5: §7.3 items 5–10 (request identity; only decisive outcomes stored, transient ones release the claim; lost owner defers to new owner; verbatim storage via migration 002; token-compared takeover; replay after expiry) | The Phase 1 text did not say which outcomes become permanent or what a superseded owner returns; storing "retry" permanently would trap clients, and jsonb would break byte-identical replays |
 | 2026-11-28 | Lease-owner names made unique per process lifetime (`<replica>:<pid>-<random>/<component>`); `stop_grace_period: 20s` for the replicas; §7.6 states that the status compare-and-set, not the lease, fences stale processes | Found while verifying graceful shutdown: restarted containers reuse PIDs; Docker's default 10 s grace equalled uvicorn's 10 s drain, so the lease hand-off could be cut off |
-| 2026-11-28 | Phase 11 corrections to match the code: H2 and §9 #9 order of void and stock release; §6.2 worker transitions (always via `PAYMENT_UNKNOWN`); §4.2 reserve step order (response stored, stock updated last); idempotency key retention (no clean-up job); §10 condensed into a pointer to `API.md`; checkout sequence diagram; failure scenarios #21–#23 | The text described the Phase 1 plan in those places, not the final implementation |
+| 2026-11-28 | Phase 11 corrections to match the code: H2 and §9 #9 order of void and stock release; §6.2 worker transitions (always via `PAYMENT_UNKNOWN`); §4.2 reserve step order (response stored, stock updated last); idempotency key retention (no clean-up job); §10 rewritten as a per-endpoint contract; checkout sequence diagram; failure scenarios #21–#23 | The text described the Phase 1 plan in those places, not the final implementation |
 | 2026-11-28 | Level 3 "why this node" API: `POST /allocations/explain` (read-only); for each chosen node and the nearest alternatives, the best plan that uses it and why it was or was not chosen | The §12.3 plan kept only the plan's explanation field; there was time to build the real item, and every verdict is checked against brute force |
 | 2026-11-28 | Stock rows are updated as the LAST statements of reserve, confirm, decline and void transactions (§4.2); `release_stock` locks with `FOR NO KEY UPDATE` | Shortens hot-row lock hold time. Measured with `harness/hot_sku_bench.py`: 137 → 141 holds/s, within noise, so hot-SKU handling stays in §11 (not claimed) |
 | 2026-11-27 | Phase 6: payment mock persists in its own `payments` database; outcome per ref is a deterministic function of the ref (or a forced test token); void is one atomic upsert; details added to A16 and the component diagram | Restarts must not lose payment state; a retry must never re-roll an outcome; charge/void races must never leave money taken |

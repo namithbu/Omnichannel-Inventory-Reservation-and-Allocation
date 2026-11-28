@@ -8,12 +8,8 @@ moment.
 | Document | What it is for |
 |---|---|
 | **This README** | What the system does, and how to run, test and evaluate it |
-| [`docs/DESIGN_BRIEF.md`](docs/DESIGN_BRIEF.md) | **The 2-page design document:** assumptions, components, data model, consistency model, failure modes, what was left out |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | The full design reference behind the brief: the hard core, proofs, state machines, all failure scenarios, the change log |
-| [`docs/API.md`](docs/API.md) | Every endpoint: headers, bodies, status codes, idempotency, real example responses |
-| [`docs/IMPLEMENTATION_NOTES.md`](docs/IMPLEMENTATION_NOTES.md) | How each part was built, the alternatives considered, the trade-offs, by phase |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | The full design: the hard core, assumptions, architecture, data model, state machines, consistency model, allocation, failure scenarios, the API contract (§10), what was left out, the change log |
 | [`docs/TEST_RESULTS.md`](docs/TEST_RESULTS.md) | Every test and harness run actually executed, with results, plus what was not tested |
-| [`docs/evidence/`](docs/evidence/) | Raw JSON outputs of the harness runs that the results cite |
 
 ---
 
@@ -128,7 +124,7 @@ unique constraints and `SKIP LOCKED` work queues. There is no Redis and no messa
 | `app/benchmarks/allocator_bench.py` | In-process allocator speed and quality benchmark |
 | `harness/` | **Separate from the application:** payment mock, data generator, load, replay, invariant checker, chaos, allocation benchmark, hot-SKU benchmark, graceful-shutdown scenarios, checker self-tests |
 | `nginx/` | Load-balancer image and config |
-| `docs/` | Design, API, implementation notes, test results, evidence |
+| `docs/` | `DESIGN.md` (design and API contract) and `TEST_RESULTS.md` (test and harness results) |
 
 ## 6. Configuration
 
@@ -214,7 +210,8 @@ curl -i http://localhost:8080/healthz   # through nginx; repeat it and X-Replica
 
 ## 8. Using the API
 
-Full reference: **[`docs/API.md`](docs/API.md)**. Interactive Swagger UI: **http://localhost:8080/docs**. Its
+Endpoint contract (every status code, idempotency rules): **[`docs/DESIGN.md`](docs/DESIGN.md) §10**.
+Interactive Swagger UI: **http://localhost:8080/docs**. Its
 request schemas are accurate; its response schemas are generic, because responses are sent as stored raw JSON so
 that replays are byte-identical.
 
@@ -318,10 +315,9 @@ Targets can be overridden with `HARNESS_BASE_URL`, `HARNESS_DATABASE_URL` and `H
 
 ## 11. Results and evidence
 
-- Each harness run writes a JSON report to `harness/out/`, which is git-ignored and overwritten on every run.
-- Curated copies of the runs that `docs/TEST_RESULTS.md` cites are kept in `docs/evidence/`, for example
-  `phase10_chaos.json`, `phase10_replay.json`, `phase10_allocation_bench.json` and
-  `phase10_graceful_shutdown.json`.
+- Each harness run prints its results and writes a JSON report to `harness/out/` (for example `chaos.json`,
+  `replay.json`, `allocation_bench.json`, `invariants.json`). The folder is git-ignored and overwritten on every
+  run, so rerunning a script reproduces its report.
 - `docs/TEST_RESULTS.md` starts with a consolidated summary: what passed, what was measured, what was skipped
   and why, and what was **not** tested.
 

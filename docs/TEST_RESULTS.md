@@ -1,7 +1,7 @@
 # Test and harness results
 
-Every entry below was actually executed. Raw outputs of harness runs are stored in `docs/evidence/`:
-`final_*` files are from the final code (2026-11-28), and `phase9_*` / `phase10_*` files are from those phases.
+Every entry below was actually executed. Each harness script prints its results and writes a JSON report to
+`harness/out/` (git-ignored, overwritten on every run); the "Report" column names the file a rerun produces.
 
 The consolidated summary comes first. After it, each phase records its own tests, verifications and the
 issues they found, in order. Test counts in a phase section are those of that phase (30 → 281).
@@ -38,23 +38,21 @@ Suites and what they target (test counts per file):
 Run on 2026-11-28 after the lock-last change. Each `seed.py --reset` is a fresh seed: 1,370 units, of which
 1,200 are sellable and 170 are safety stock.
 
-| DoD item | Command | Result | Evidence |
+| DoD item | Command | Result | Report |
 |---|---|---|---|
-| 5,000 concurrent checkouts, 50 SKUs, ~1,200 units | `seed.py --reset`, `load.py`, `check_invariants.py --settled 120` | **PASS**: 0 transport errors, 0 other HTTP errors, served app1 2,500 / app2 2,500; client p50 662 ms, p95 1,873 ms. Afterwards: sold **1,200** (every sellable unit, never more), reserved 0, orders CONFIRMED 493 / DECLINED 84 / FAILED 12; all 18 invariant checks pass | Printed output (this run's `invariants.json` was later overwritten); same result in Phase 10: `phase10_invariants_after_chaos_and_retries.json` |
+| 5,000 concurrent checkouts, 50 SKUs, ~1,200 units | `seed.py --reset`, `load.py`, `check_invariants.py --settled 120` | **PASS**: 0 transport errors, 0 other HTTP errors, served app1 2,500 / app2 2,500; client p50 662 ms, p95 1,873 ms. Afterwards: sold **1,200** (every sellable unit, never more), reserved 0, orders CONFIRMED 493 / DECLINED 84 / FAILED 12; all 18 invariant checks pass | Printed output; `harness/out/invariants.json` |
 | `sold + reserved + available = initial` per SKU and node; no node below safety stock; no allocation without stock | `check_invariants.py` | **PASS** (above, and after chaos below) | as above |
-| 500 random idempotency replays | `replay.py` | **PASS**: 500/500 byte-identical status and body (409 × 433, 201 × 48, 402 × 11, 202 × 8), all flagged `Idempotent-Replayed`; orders, reservations, keys, stock and provider ledger unchanged | `final_replay.json` |
-| Kill a replica mid-run; reserved = 0 within 6 minutes; invariants hold | `seed.py --reset`, `chaos.py` | **PASS**: app1 SIGKILLed at 13.9 s; settled **290.0 s** after the kill (driven by the 5-minute TTL of the 60 abandoned carts); reserved 0; every invariant holds. The 91 requests in flight on app1 got nginx 502s plus 1 transport error; safe to retry with the same key (verified in Phase 10) | `final_chaos.json`, `final_load_summary_chaos_run.json` |
-| Split-shipment rate at or below (Level 2: strictly below) the **printed** greedy baseline | `seed.py --reset`, `allocation_bench.py` | **PASS**: optimal **13.2 %** vs greedy **75.8 %** (500 orders via the API on the same stock); 500/500 optimal plans equal to an independent brute-force optimum; preview changed no stock | `final_allocation_bench.json` |
+| 500 random idempotency replays | `replay.py` | **PASS**: 500/500 byte-identical status and body (409 × 433, 201 × 48, 402 × 11, 202 × 8), all flagged `Idempotent-Replayed`; orders, reservations, keys, stock and provider ledger unchanged | `harness/out/replay.json` |
+| Kill a replica mid-run; reserved = 0 within 6 minutes; invariants hold | `seed.py --reset`, `chaos.py` | **PASS**: app1 SIGKILLed at 13.9 s; settled **290.0 s** after the kill (driven by the 5-minute TTL of the 60 abandoned carts); reserved 0; every invariant holds. The 91 requests in flight on app1 got nginx 502s plus 1 transport error; safe to retry with the same key (verified in Phase 10) | `harness/out/chaos.json`, `harness/out/load_summary.json` |
+| Split-shipment rate at or below (Level 2: strictly below) the **printed** greedy baseline | `seed.py --reset`, `allocation_bench.py` | **PASS**: optimal **13.2 %** vs greedy **75.8 %** (500 orders via the API on the same stock); 500/500 optimal plans equal to an independent brute-force optimum; preview changed no stock | `harness/out/allocation_bench.json` |
 
-The same five items also passed in Phase 9 and Phase 10; see those sections and the `phase9_*` / `phase10_*`
-evidence files.
+The same five items also passed in Phase 9 and Phase 10; see those sections.
 
 ### C. Other live-stack verifications
-| Verification | Result | Evidence |
+| Verification | Result | Report / source |
 |---|---|---|
-| Graceful shutdown and lease handover: 7 scenarios (`harness/graceful_shutdown.py`) | **PASS**, all 7. A stop during a delayed charged / lost payment; a lease taken over while the handler still runs (charged / lost); takeover and stop together; a 30-request burst (13 leases released, 0 connection errors); a recovery lease handed to app2 1.1 s after the stop with 9.1 s of lease left. On a fresh seed afterwards, `check_invariants.py --settled` passed. Three complete passing runs (the third during Phase 11 verification, see the note in section F) | `phase10_graceful_shutdown.json`, `final_graceful_shutdown.json`; Phase 10 section |
+| Graceful shutdown and lease handover: 7 scenarios (`harness/graceful_shutdown.py`) | **PASS**, all 7. A stop during a delayed charged / lost payment; a lease taken over while the handler still runs (charged / lost); takeover and stop together; a 30-request burst (13 leases released, 0 connection errors); a recovery lease handed to app2 1.1 s after the stop with 9.1 s of lease left. On a fresh seed afterwards, `check_invariants.py --settled` passed. Three complete passing runs (the third during Phase 11 verification, see the note in section F) | `harness/out/graceful_shutdown.json`; Phase 10 section |
 | Explanation API on the live stack | **PASS**: 2 integration tests (the problem statement's W1/S7/W2 example, safety stock, errors) | part of the 281 |
-| API reference examples | Every example in `docs/API.md` captured from the running stack on 2026-11-28 | `docs/API.md` |
 | Operations: Postgres restart, payment mock down, config validation, no secrets in 167 log lines | **PASS** | Phase 10 section |
 
 ### D. Performance measurements (not pass/fail; one laptop, Docker Desktop)
@@ -64,7 +62,7 @@ evidence files.
 | Allocator in-process: hardest scenario (flash sale, 8 lines) | p50 13 ms / p95 96 ms / max 348 ms; 2 of 2,700 orders not proven optimal, and labelled as such | Phase 3 |
 | Load of 5,000 checkouts at 200 in flight, through nginx from the host | ~160–213 req/s; client p50 0.66–0.81 s / p95 1.6–1.9 s. Server-side in-network p50 47–107 ms; the gap is Docker Desktop port forwarding | Phase 10, and B above |
 | Worker sizing (in-network) | 1 × 20 pool: p50 1,035 ms / p95 2,524 ms; 2 × 10: 57 / 1,667 (chosen); 4 × 10: 47 / 1,446 | Phase 10 |
-| Hot SKU: 1,500 single-unit holds on one (SKU, node) row, 200 in flight | Baseline median **137.2** holds/s; after lock-last **141.2**: within run-to-run spread (132.8–142.8), so **no gain claimed** | `final_hot_sku_baseline.json`, `final_hot_sku_lock_last.json` |
+| Hot SKU: 1,500 single-unit holds on one (SKU, node) row, 200 in flight | Baseline median **137.2** holds/s; after lock-last **141.2**: within run-to-run spread (132.8–142.8), so **no gain claimed** | `harness/out/hot_sku_baseline.json`, `harness/out/hot_sku_lock_last.json` (`--label baseline` / `--label lock_last`) |
 
 ### E. Not tested (and why)
 | Scenario | Why not | Mitigation |
@@ -83,7 +81,7 @@ The integration tests write their own prefixed data and leave payment records in
 pass. Always reseed before a harness run; the documented flow does.
 
 During Phase 11 verification, `graceful_shutdown.py --help` **ran the scenarios**, because the script had no
-argument parser. All 7 passed (`final_graceful_shutdown.json`) and no data was left behind (0 `GS-` rows). The
+argument parser. All 7 passed and no data was left behind (0 `GS-` rows). The
 script now parses its arguments, so `--help` only prints usage (verified: exit 0, no container restarted).
 Harness self-tests afterwards: 9 passed.
 ## Phase 2 — Infrastructure (2026-11-27)
@@ -333,7 +331,7 @@ The script was corrected to compare only application answers; the run was repeat
 ### Issue found
 - First `docker compose up --build` of this phase did not recreate the exited `migrate` container, so migration 003
   was not applied; both replicas reported `schema_behind_code` and stayed unhealthy (the health gate worked). A
-  second `up` applied it. Recorded for Phase 10 (IMPLEMENTATION_NOTES).
+  second `up` applied it. Fixed in Phase 10.
 
 ### Not verified (Phase 7)
 - A replica killed while *its own recovery worker* is mid-recovery is covered by the stale-worker and
@@ -511,8 +509,8 @@ Before / after on the reviewer's path (host → nginx :8080, `python harness/loa
 | Pool under load | `/healthz` per-process figures used for the table above; no pool timeouts in any run |
 ### Graceful shutdown and lease handover — focused verification (2026-11-28)
 
-`python harness/graceful_shutdown.py` (live stack; checkouts sent directly to app1 :8001; evidence
-`docs/evidence/phase10_graceful_shutdown.json`). Every scenario checks: final status agrees with the provider's money,
+`python harness/graceful_shutdown.py` (live stack; checkouts sent directly to app1 :8001; report
+`harness/out/graceful_shutdown.json`). Every scenario checks: final status agrees with the provider's money,
 one final transition, an unbroken transition chain, one order per key, held stock fully sold or returned, and a
 replay through app2 byte-identical to the client's first answer.
 
