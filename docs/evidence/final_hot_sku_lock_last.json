@@ -1,0 +1,46 @@
+{
+  "label": "lock_last",
+  "runs": [
+    {
+      "requests": 1500,
+      "wall_s": 10.63,
+      "holds": 1500,
+      "holds_per_s": 141.2,
+      "responses": {
+        "201": 1500
+      },
+      "p50_ms": 1076.4,
+      "p95_ms": 1740.5,
+      "reserved_units_matches_holds": true,
+      "conservation_ok": true
+    },
+    {
+      "requests": 1500,
+      "wall_s": 10.5,
+      "holds": 1500,
+      "holds_per_s": 142.8,
+      "responses": {
+        "201": 1500
+      },
+      "p50_ms": 1055.4,
+      "p95_ms": 1809.3,
+      "reserved_units_matches_holds": true,
+      "conservation_ok": true
+    },
+    {
+      "requests": 1500,
+      "wall_s": 11.29,
+      "holds": 1500,
+      "holds_per_s": 132.8,
+      "responses": {
+        "201": 1500
+      },
+      "p50_ms": 1126.3,
+      "p95_ms": 1845.3,
+      "reserved_units_matches_holds": true,
+      "conservation_ok": true
+    }
+  ],
+  "holds_per_s_median": 141.2,
+  "all_conserved": true
+}

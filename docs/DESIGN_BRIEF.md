@@ -1,7 +1,8 @@
 # P1 — Omnichannel Inventory Reservation and Allocation: Design Brief
 
-Two-page design document. The full reference (proofs, every state machine, 20 failure scenarios) is
-[`DESIGN.md`](DESIGN.md); section numbers below point there.
+Two-page design document. The full reference (proofs, every state machine, 23 failure scenarios, a checkout
+sequence diagram) is [`DESIGN.md`](DESIGN.md), and section numbers below point there. The endpoints are in
+[`API.md`](API.md).
 
 ## 1. Assumptions (the gaps in the brief, and what I chose)
 
@@ -64,8 +65,9 @@ background workers, so there is no special worker to lose.
   stock released → `PAYMENT_FAILED`. Unresolved for 60 s → void. A DB transaction is never held across an
   HTTP call, and the worker never sends a charge.
 - **Crash recovery:** saga state and a 10 s lease live on the order row. Either replica's worker claims
-  expired leases with `SKIP LOCKED` and rolls forward from the persisted state. Expired holds return within
-  about 1 s of `expires_at`, with no API call.
+  expired leases with `SKIP LOCKED` and rolls forward from the persisted state. A stale process is fenced by
+  the status compare-and-set, not by the lease. On a graceful stop, a process hands its leases over at once.
+  Expired holds return within about 1 s of `expires_at`, with no API call.
 - **Allocation (§8):** set cover, solved exactly with branch-and-bound over k = 1…4 shipments with
   dominance pruning and a 100,000-step budget. Each plan is labelled `optimal`, `min_shipments` or
   `heuristic`, and ties break deterministically on (km, node_id). Greedy (nearest node per line) is kept as
@@ -83,6 +85,7 @@ background workers, so there is no special worker to lose.
 | `kill -9` after `PAID`, before allocation | The other replica (or the restarted one) confirms the order | Lease expires; CAS makes the step run once |
 | `kill -9` before or during the charge | Query → charged: continue; not found: void + release | Charge deduplicated by `payment_ref`; tombstone |
 | Retry with the same key, while the first call runs or after it | Same order ID and status code, one order | Claim-first key, response stored with the effect |
+| Graceful stop during a slow payment | Request finishes (202); leases released; the other replica settles the order | Status compare-and-set; verified live |
 | Postgres down | `503`, workers back off | Every step is one transaction |
 
 ## 6. Deliberately left out (§11)

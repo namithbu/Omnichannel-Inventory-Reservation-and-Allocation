@@ -3,6 +3,27 @@
 A running log, written during the build. One entry per phase: what was built, what deviated from
 `DESIGN.md` and why, and anything surprising. Design changes are made in `DESIGN.md` first (see its §13).
 
+The phase entries are chronological. A later phase can supersede an earlier note, and where that happened the
+earlier note says so ("Resolved in …"). The summary below describes the **final** implementation and points to
+the phase that explains each part.
+
+## Final implementation at a glance
+
+| Topic | How it works in the final code | Where explained |
+|---|---|---|
+| **Allocation** | `allocator.py`, pure functions. Builds a capped coverage vector per node, applies K-dominance pruning (K = 4), then exact branch-and-bound by increasing shipment count with distance, per-line and total-coverage bounds, under a 100,000-step budget. Quality labels `optimal` / `min_shipments` / `heuristic`; deterministic tie-break on sorted `(km, node_id)`. `allocate_greedy` is the printed baseline; `explain()` gives "why this node". Runs in a worker thread | Phase 3; Final additions |
+| **Inventory correctness** | One `stock` row per (SKU, node) with `CHECK` constraints: conservation, non-negative, safety floor. A hold is a conditional `UPDATE … WHERE available - q >= safety_stock` under READ COMMITTED, applied in `(sku, node_id)` order as the **last** statements of the transaction. Zero rows matched → the whole transaction rolls back → re-plan (≤ 5 attempts) | Phase 4; Final additions |
+| **Reservation expiry** | `sweeper.py` in every process, every 1 s. Takes `FOR UPDATE SKIP LOCKED` batches of lapsed `HELD` rows, marks them `EXPIRED`, and returns stock summed per (SKU, node). Checkout's own guard (`expires_at > now()`) makes correctness independent of sweep timing | Phase 4 |
+| **Idempotency** | `idempotency.py`. The key is claimed first (`owner_token` + lease); the response is stored in the effect's own transaction, verbatim (`text`); only decisive outcomes are stored; a takeover is allowed only while no order is linked; a duplicate waits up to 10 s, then gets `409 REQUEST_IN_PROGRESS` | Phase 5, Phase 7 |
+| **Payment uncertainty** | `payments.py` maps every non-decisive answer (timeout, 5xx, 409, a `VOIDED` charge reply) to UNKNOWN. The order goes to `PAYMENT_UNKNOWN` with stock held. Recovery queries, then confirms, declines, or moves to `VOIDING` (stock released) → void (refund or tombstone) → `PAYMENT_FAILED`; after 60 s unresolved → `VOIDING` | Phase 6, Phase 7 |
+| **Checkout saga and crash recovery** | `checkout.py` and `saga_worker.py`. Each step is one transaction and a status compare-and-set under the order row lock. Saga state and the lease live on the order row; every process's recovery worker claims expired leases with `SKIP LOCKED`; the worker never charges | Phase 7 |
+| **Read endpoints** | `read_api.py`. One `REPEATABLE READ, READ ONLY` snapshot per response; current state, never a stored response; secrets never exposed. Also preview and explain (read-only) | Phase 8; Final additions |
+| **Assessment harness** | `harness/`, independent of the app: HTTP for actions, its own SQL for checks. Seed, load, replay, 18-check invariant checker, chaos, allocation benchmark, hot-SKU benchmark, graceful-shutdown scenarios, checker self-tests | Phase 9; Final additions |
+| **Database resource management** | psycopg async pool per worker process (2–10 connections, `check_connection` after a Postgres restart, 5 s acquisition timeout → 503). A statement timeout of 10 s. `run_tx` retries deadlocks and serialization failures with jitter. No transaction spans an HTTP call | Phase 2, Phase 10 |
+| **Logging and errors** | `logs.py`: JSON lines with `replica`, `pid`, `event`, ids; `request_id` from nginx; transition events emitted only after commit. `errors.py`: one `{"error": CODE}` contract (`VALIDATION_ERROR`, `DATABASE_UNAVAILABLE` / `DATABASE_CONFLICT` 503, `INTEGRITY_VIOLATION` / `INTERNAL_ERROR` 500), and the same classification in background loops | Phase 10 |
+| **Graceful shutdown and lease handover** | uvicorn drains requests (≤ 10 s), then the lifespan cancels the workers and calls `release_own_leases` for this process's own lease-owner names; Docker allows 20 s. Lease-owner names are unique per process lifetime. Stale processes are fenced by status compare-and-set, not by the lease | Phase 10; Final additions |
+| **Performance and operational configuration** | 2 uvicorn workers per replica × pool 10 (measured). nginx keep-alive shorter than uvicorn's. Explicit image tags so `up --build` recreates changed containers. Validated configuration (unsafe combinations refuse to start). Per-process pool figures on `/healthz` | Phase 9, Phase 10 |
+
 ## Phase 0 — Setup (2026-11-27)
 - Git repository initialised on `main`; `.gitattributes` forces LF so scripts work inside Linux containers.
 - Problem-statement PDFs are git-ignored (the rules forbid sharing them).
@@ -138,7 +159,7 @@ no longer exists. This is what lets the property test demand exact equality with
 | **Release sums quantities per row and locks rows in sorted order first** | Plain `UPDATE … FROM reservation_lines` | `UPDATE … FROM` applies only one joined row per target row (would lose units); sorted locking avoids deadlocks with reservations |
 | **Sweeper drains full batches immediately, backs off exponentially (max 30 s) on errors** | Fixed interval | Expiry catches up quickly after a burst; a database outage cannot crash or spin the loop |
 | **`expires_at` set by the database (`now() + ttl`)** | App clock | Replicas cannot disagree about expiry (A7) |
-| **No `GET /reservations/{id}`** | Add it now for convenience | Read endpoints are Phase 8; tests read the database directly |
+| **No `GET /reservations/{id}`** (added in Phase 8) | Add it now for convenience | Read endpoints are Phase 8; tests read the database directly |
 
 ### Infrastructure changes made in this phase (and why)
 - **Dockerfile restructured into `deps → runtime` and `deps → test`.** The test stage used to build on the
@@ -150,7 +171,7 @@ no longer exists. This is what lets the property test demand exact equality with
   now lives outside OneDrive, in `%USERPROFILE%\.venvs\aptos-p1`) and made checks tolerant of brief host load.
 - **Compose `x-app-env` anchor**: the replicas share one environment block (plus `REPLICA_ID`).
 
-### Phase 5+ dependencies noted (not implemented in Phase 4)
+### Phase 5+ dependencies noted (not implemented in Phase 4; all delivered in Phases 5 and 7)
 - `POST /reservations` does not yet take an `Idempotency-Key` (Phase 5 wraps it).
 - `release_stock()` is ready for checkout compensation (Phase 7); checkout's `HELD → CHECKING_OUT` guard on
   `expires_at > now()` (Phase 7) is what makes the sweeper/checkout race safe; the sweeper already touches only
@@ -315,7 +336,7 @@ stock rows in `(sku, node_id)` order — the global lock order. A step whose exp
 | **Duplicate of a key whose order is still active → `409 REQUEST_IN_PROGRESS`, nothing stored** | Store a 202 (Phase 1 plan) | A client that never received any answer would otherwise be stuck with "unknown" forever |
 | **Fault injection via `X-Fault`, only when `FAULT_INJECTION=1`** | Kill containers from tests; mock-only crash tests | Lets tests SIGKILL a real process at an exact saga step; the header is ignored in every compose service |
 
-### Known issue found (not fixed in this phase)
+### Known issue found (not fixed in this phase; **resolved in Phase 10**, issue #1)
 - **`docker compose up --build` did not recreate the exited `migrate` container after its image changed**, so
   migration 003 was not applied on the first `up` (Compose kept the old one-shot container). The Phase 2 health
   gate caught it: both replicas reported `schema_behind_code` and stayed unhealthy; a second `up` recreated
@@ -364,7 +385,7 @@ to compare optimal and greedy plans on the same stock (§8.6) and to answer "why
 | **Never expose** card tokens, owner tokens, lease owner/expiry, attempt counters | — | Not needed by a client; tested by scanning 80 responses |
 | **`history.by` shows the actor (`app1/checkout`, `app2/recovery`)** | Hide it | Lets an operator see that recovery finished an order (requested: "orders completed by a recovery worker") |
 
-### Infrastructure issue (extends the Phase 7 note)
+### Infrastructure issue (extends the Phase 7 note; **resolved in Phase 10**, issue #1)
 `docker compose up --build -d --wait` built new images but **did not recreate any container** (replicas
 included) on the first run of this phase; the new routes returned 404 until a second `docker compose up -d`
 recreated everything. Reliable sequence used from here on: `docker compose build` then `docker compose up -d
@@ -422,7 +443,7 @@ Every change below was driven by a reproduced failure or a measurement; numbers 
 | 4 | Logs were free text; no correlation id; uvicorn access log duplicated nginx's | — | `logs.py`: JSON lines; `request_id` from nginx's `X-Request-Id` (echoed back); `order_id` on every order event; transition events emitted only after commit (`run_tx` buffers); `--no-access-log` |
 | 5 | Hard-coded pool/connect timeouts; nothing stopped unsafe timing combinations | — | `DB_POOL_TIMEOUT_SECONDS`, `DB_CONNECT_TIMEOUT_SECONDS`, `LOG_FORMAT`; cross-field validation (saga lease and idempotency lease must exceed the payment timeout) |
 | 6 | A stopping replica's in-flight orders waited out their 10 s lease | — | On graceful shutdown each process releases the leases it owns (`release_own_leases`) |
-| 7 | With several processes per container, all shared one lease-owner name | Actor was `app1/recovery` for every process | Actor is now per process: `app1:<pid>/recovery` |
+| 7 | With several processes per container, all shared one lease-owner name | Actor was `app1/recovery` for every process | Actor is now per process: `app1:<pid>/recovery` (extended later the same day to `app1:<pid>-<random>/recovery`, see Final additions) |
 | 8 | No visibility into connection-pool pressure | — | `/healthz` includes per-process pool figures (size, idle, waiting now, total wait, timeouts, connections lost) |
 
 ### Decisions and alternatives
@@ -447,3 +468,84 @@ Every change below was driven by a reproduced failure or a measurement; numbers 
 - uvicorn's supervisor process prints two plain-text startup lines before the JSON-configured workers start.
 - A `SIGKILL`ed replica drops the requests in flight on it (92 in the Phase 10 chaos run, up from 1 in Phase 9 because the faster server now has ~100 requests genuinely in flight per replica instead of queued in the client). Clients get a 502 and must retry with the same key; verified safe.
 - On Windows/Docker Desktop, client-observed latency at 160 req/s is still ~8× nginx's own figure (port forwarding from host into the VM). Measured in-network, server-side p50 is 47–107 ms.
+## Final additions after the Phase 10 report (2026-11-28)
+
+Requested by the final audit and reviews. Each change was verified (TEST_RESULTS, "Final consolidated
+results" and Phase 10).
+
+### Level 3: allocation explanation API ("why this node")
+- `allocator.explain()` returns `NodeVerdict`s for the chosen nodes and up to 8 of the nearest other candidates:
+  what the node can supply (safety stock excluded), the best plan that uses it (`1 + rest.shipments`,
+  `km + rest.km`, where `rest` is the optimal plan for the remaining demand without that node), and a reason.
+- `POST /allocations/explain` in `read_api.py`. It is read-only, takes no idempotency key, and validates like
+  preview.
+- Tests: `unit/test_allocator_explain.py` (6 tests, including a Hypothesis property test that checks every
+  verdict against an independent brute-force search) and 2 API tests in `integration/test_read_api.py`.
+- Alternative considered: report only the search statistics (the Phase 1 fallback in DESIGN §12.3). Rejected
+  because statistics do not answer "why not W1". A verdict backed by a real optimal alternative does.
+
+### Hot-SKU attempt: stock rows updated last ("lock last")
+- `reservations.reserve()` now inserts the reservation, stores the idempotency response, and runs the
+  conditional decrements **last** (`insert_reservation` + `take_stock`).
+- `checkout.confirm / decline / begin_voiding` likewise move the stock update after the shipments and the
+  stored response.
+- `release_stock` locks with `FOR NO KEY UPDATE`, which does not conflict with the `FOR KEY SHARE` that the
+  reservation-line foreign key takes.
+- The lock order is unchanged: orders → reservations → stock.
+- Measured with the new `harness/hot_sku_bench.py` (1,500 single-unit holds of one SKU whose stock is on one
+  row, 200 in flight):
+  - before: median **137.2** holds/s (132.1 / 137.2 / 137.7);
+  - after: **141.2** (141.2 / 142.8 / 132.8).
+
+  The difference is inside the run-to-run spread, so **no gain is claimed**. The probe showed the remaining
+  cost is commit and WAL flush time while the row lock is held, which only sharding or batching would remove
+  (README, "another week").
+- The change was kept: it is correct, does no harm, and 281 tests plus the full harness pass with it. One test
+  was adjusted, because it patched the old `apply_plan` call site.
+
+### Graceful shutdown and lease handover: verification and two fixes
+Verified with the new `harness/graceful_shutdown.py`: 7 live scenarios, all passing (TEST_RESULTS Phase 10).
+- **Fix: lease-owner names unique per process lifetime.** `process_actor()` returns
+  `<replica>:<pid>-<6 hex>/<component>`. A restarted container reuses PIDs (always 8 and 9 here), so the PID
+  alone let a new process carry the same owner name as the dead one it replaced. The random part is created
+  once per PID, so the checkout and recovery actors of one process share it.
+- **Fix: `stop_grace_period: 20s`** for `app1` / `app2`. Docker's default 10 s equalled uvicorn's
+  `--timeout-graceful-shutdown 10`. A request using its full 10 s would therefore have been SIGKILLed before
+  the lifespan shutdown released the process's leases. That would not break correctness, but the hand-off
+  would be lost.
+- **Confirmed by reading the code (no change):**
+  - Stale processes are fenced by the status compare-and-set in `_transition` (row lock plus expected status),
+    not by the lease.
+  - Idempotency writes are fenced by `owner_token`.
+  - `release_own_leases` can only expire the calling process's own leases.
+  - uvicorn 0.32.1 drains requests **before** the lifespan shutdown. After its timeout it cancels the
+    remaining requests but does not await them.
+
+### Remaining limitations (added to Phase 10's list)
+- Graceful shutdown of a request that runs longer than uvicorn's 10 s timeout is **not tested live**. With a 2 s
+  payment timeout no handler runs that long without fault injection. If one did, it would be cancelled without
+  being awaited, and the status compare-and-set keeps the overlap safe.
+- A stale recovery worker may repeat a provider **query or void**. Both are idempotent, and the worker never
+  sends a charge.
+- A `SIGKILL` releases no lease; recovery waits for the 10 s lease to expire.
+- The integration tests leave payment records in the mock's ledger. `check_invariants.py` then reports "charge
+  without a matching order" until `seed.py --reset` (the documented harness flow reseeds first).
+- `docker-compose.yml` passes only part of the configuration through (README section 6 lists which). The rest
+  uses code defaults unless the compose file is edited.
+
+## Phase 11 — Documentation and submission preparation (2026-11-28)
+- **README rewritten for a reviewer who has never seen the project:** problem and solution, capabilities,
+  requirements, architecture, layout, configuration (split into what `.env` can change and what it cannot),
+  setup, migrations, API tour, tests, harness, evidence, operations, limitations, next steps,
+  troubleshooting.
+- **`docs/API.md` (new):** every endpoint, checked against the route code, with example responses captured
+  from the running stack.
+- **`DESIGN.md`:** status line changed to "final, as built". The passages that still described the Phase 1
+  plan (void/release order, worker transitions, reserve step order, key retention, allocator thread) were
+  corrected. Added a checkout sequence diagram, the graceful-stop failure mode and scenarios #21–#23, and
+  replaced §10 with a pointer to `API.md`. Every change is logged in DESIGN §13.
+- **`TEST_RESULTS.md`:** a consolidated summary of what passed, what was skipped and why, what was measured,
+  and what was not tested.
+- **One harness fix, no application change:** `harness/graceful_shutdown.py` had no argument parser, so
+  `--help` ran the scenarios, which stop and restart containers. Found while verifying the documented commands.
+  It now parses its arguments (no options), so `--help` only prints usage.

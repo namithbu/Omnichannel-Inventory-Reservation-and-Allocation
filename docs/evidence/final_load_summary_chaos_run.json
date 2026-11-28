@@ -1,0 +1,25 @@
+{
+  "requests": 5000,
+  "wall_seconds": 23.5,
+  "throughput_rps": 213.2,
+  "confirmed_201": 474,
+  "declined_402": 100,
+  "failed_402": 0,
+  "payment_unknown_202": 34,
+  "out_of_stock_409": 4300,
+  "stock_contended_409": 0,
+  "other_http": {
+    "http_502_malformed_body": 91
+  },
+  "transport_errors": 1,
+  "transport_error_kinds": {
+    "RemoteProtocolError": 1
+  },
+  "latency_ms_p50": 808.5,
+  "latency_ms_p95": 1639.2,
+  "latency_ms_max": 4022.4,
+  "served_by": {
+    "app2": 4130,
+    "app1": 778
+  }
+}

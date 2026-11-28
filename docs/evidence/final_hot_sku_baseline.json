@@ -1,0 +1,46 @@
+{
+  "label": "baseline",
+  "runs": [
+    {
+      "requests": 1500,
+      "wall_s": 11.35,
+      "holds": 1500,
+      "holds_per_s": 132.1,
+      "responses": {
+        "201": 1500
+      },
+      "p50_ms": 1237.8,
+      "p95_ms": 1913.1,
+      "reserved_units_matches_holds": true,
+      "conservation_ok": true
+    },
+    {
+      "requests": 1500,
+      "wall_s": 10.94,
+      "holds": 1500,
+      "holds_per_s": 137.2,
+      "responses": {
+        "201": 1500
+      },
+      "p50_ms": 1143.5,
+      "p95_ms": 1904.8,
+      "reserved_units_matches_holds": true,
+      "conservation_ok": true
+    },
+    {
+      "requests": 1500,
+      "wall_s": 10.89,
+      "holds": 1500,
+      "holds_per_s": 137.7,
+      "responses": {
+        "201": 1500
+      },
+      "p50_ms": 1151.9,
+      "p95_ms": 1928.1,
+      "reserved_units_matches_holds": true,
+      "conservation_ok": true
+    }
+  ],
+  "holds_per_s_median": 137.2,
+  "all_conserved": true
+}

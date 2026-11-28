@@ -17,7 +17,9 @@ client got. Uses its own SKU / nodes / zone (prefix GS-), deleted afterwards. Re
 """
 from __future__ import annotations
 
+import argparse
 import concurrent.futures as cf
+import json
 import subprocess
 import sys
 import threading
@@ -195,7 +197,7 @@ def app1_shutdown_log(since: str) -> list[str]:
         if any(w in line for w in wanted):
             text = line[line.find("|") + 1:].strip()
             try:
-                rec = __import__("json").loads(text)
+                rec = json.loads(text)
                 text = f"pid {rec.get('pid')}: {rec.get('msg')}"
             except ValueError:
                 pass
@@ -318,6 +320,8 @@ SCENARIOS = [
 
 
 def main() -> int:
+    # No options: parsing still matters, so that `--help` prints this description instead of stopping replicas.
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     wait_healthy(APP1)
     wait_healthy(APP2)
     results = [scenario(*s) for s in SCENARIOS] + [scenario_handover()]

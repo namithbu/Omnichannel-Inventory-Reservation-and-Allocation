@@ -1,17 +1,91 @@
 # Test and harness results
 
-Every entry below was actually executed. Raw outputs of harness runs are stored in `docs/evidence/`.
+Every entry below was actually executed. Raw outputs of harness runs are stored in `docs/evidence/`:
+`final_*` files are from the final code (2026-11-28), and `phase9_*` / `phase10_*` files are from those phases.
 
-## Definition of Done tracking
+The consolidated summary comes first. After it, each phase records its own tests, verifications and the
+issues they found, in order. Test counts in a phase section are those of that phase (30 → 281).
 
-| Check | Definition of Done item | Command | Result |
+## Final consolidated results (2026-11-28)
+
+The state of the final code: everything after the Phase 10 fixes, the explanation API, the lock-last change and
+the graceful-shutdown fixes. Environment: Windows 11 laptop, Docker Desktop 28.3.2 (WSL 2), Compose v2.38.2,
+`postgres:16-alpine`, `python:3.13-slim`, `nginx:1.28-alpine`. Host Python 3.13 for the harness.
+
+### A. Automated tests (pytest)
+| Run | Result | Notes |
+|---|---|---|
+| `docker compose run --rm --build tests` (Linux test container, against the live stack) | **281 passed**, 0 skipped, 0 failed (150 s) | 115 unit + 166 integration. Last run after the final code change (lease-owner names) |
+| Harness checker self-tests: `python -m pytest harness/tests` | **9 passed** | Each kind of injected corruption is detected, on scratch databases |
+| **Skipped intentionally on Windows hosts** | 3 tests in `integration/test_checkout_crash.py` | `skipif(sys.platform == "win32")`: they start an extra app process and SIGKILL it at a saga step, which needs Linux. They **ran and passed** in the container run above |
+
+Suites and what they target (test counts per file):
+
+| Area | Files (tests) |
+|---|---|
+| Allocation | `unit/test_allocator.py` (42), `test_allocator_properties.py` (4, Hypothesis vs brute force), `test_allocator_explain.py` (6) |
+| Request identity, configuration, errors, logs, migrations, retries | `unit/test_request_identity.py` (14), `test_checkout_request.py` (12), `test_config.py` (15), `test_errors.py` (9), `test_logs.py` (5), `test_migration_files.py` (4), `test_run_tx.py` (4) |
+| Reservations and concurrency (last-unit races across replicas, stale plans, contention) | `integration/test_reservation_service.py` (14), `test_reservation_api.py` (20) |
+| Expiry (sweeper, expiry racing checkout, aggregation trap) | `integration/test_expiry.py` (8) |
+| Idempotency (parallel duplicates, takeover, lost ownership, replay after expiry) | `integration/test_idempotency.py` (15), `test_idempotency_api.py` (7) |
+| Payment mock contract | `integration/test_payment_mock.py` (34) |
+| Checkout saga (decline, unknown → charged / not charged, deadline, stale workers, a racing slow handler) | `integration/test_checkout_saga.py` (18), `test_checkout_api.py` (7) |
+| Real SIGKILL crashes at `after_order_created`, `after_charge`, `after_paid` | `integration/test_checkout_crash.py` (3) |
+| Reads, preview, explain, snapshot consistency, no secrets in responses | `integration/test_read_api.py` (15), `test_read_state.py` (7) |
+| Infrastructure, migrations, operations (logging, shutdown lease release) | `integration/test_infrastructure.py` (5), `test_migrations.py` (11), `test_operations.py` (2) |
+
+### B. Definition of Done: live harness runs against the Docker stack
+Run on 2026-11-28 after the lock-last change. Each `seed.py --reset` is a fresh seed: 1,370 units, of which
+1,200 are sellable and 170 are safety stock.
+
+| DoD item | Command | Result | Evidence |
 |---|---|---|---|
-| Unit + integration tests | Hard core covered by tests | `docker compose run --rm tests` | **272 passed** (Phase 10) + harness checker self-tests 9 passed |
-| 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | `python harness/load.py` then `python harness/check_invariants.py --settled 120` | **PASS** (Phase 9 and again Phase 10: 160 req/s, 0 transport errors, sold = 1,200): 5,000 requests at concurrency 200 through nginx, 0 transport errors; all 18 checks pass; sold = 1,200 = every sellable unit, never more |
-| Safety stock / allocation validity | No node below safety stock; no allocation without stock | `check_invariants.py` | **PASS**: the 170 safety units are untouched; every shipment line has stock at its node; sold = shipped per SKU and node |
-| 500 idempotency replays | Identical responses, no new orders | `python harness/replay.py` | **PASS**: 500 / 500 byte-identical (409 × 446, 201 × 46, 402 × 7, 202 × 1), all flagged `Idempotent-Replayed`; orders, reservations, keys, stock and the provider ledger unchanged |
-| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | `python harness/chaos.py` | **PASS** (Phase 10 rerun: settled 290.6 s after the kill, all invariants; the 94 requests cut off by the kill all resolved on retry with their keys). Phase 9: app1 SIGKILLed at 12.7 s during 5,000 checkouts + 60 abandoned carts; settled 290 s after the kill (driven by the 5-minute hold TTL); reserved 0; all invariants hold |
-| Allocation vs greedy | Split-shipment rate strictly below greedy | `python harness/allocation_bench.py` | **PASS**: 13.2 % vs 75.8 % (500 orders via the API on the same stock); 500 / 500 "optimal" plans confirmed by an independent brute-force search |
+| 5,000 concurrent checkouts, 50 SKUs, ~1,200 units | `seed.py --reset`, `load.py`, `check_invariants.py --settled 120` | **PASS**: 0 transport errors, 0 other HTTP errors, served app1 2,500 / app2 2,500; client p50 662 ms, p95 1,873 ms. Afterwards: sold **1,200** (every sellable unit, never more), reserved 0, orders CONFIRMED 493 / DECLINED 84 / FAILED 12; all 18 invariant checks pass | Printed output (this run's `invariants.json` was later overwritten); same result in Phase 10: `phase10_invariants_after_chaos_and_retries.json` |
+| `sold + reserved + available = initial` per SKU and node; no node below safety stock; no allocation without stock | `check_invariants.py` | **PASS** (above, and after chaos below) | as above |
+| 500 random idempotency replays | `replay.py` | **PASS**: 500/500 byte-identical status and body (409 × 433, 201 × 48, 402 × 11, 202 × 8), all flagged `Idempotent-Replayed`; orders, reservations, keys, stock and provider ledger unchanged | `final_replay.json` |
+| Kill a replica mid-run; reserved = 0 within 6 minutes; invariants hold | `seed.py --reset`, `chaos.py` | **PASS**: app1 SIGKILLed at 13.9 s; settled **290.0 s** after the kill (driven by the 5-minute TTL of the 60 abandoned carts); reserved 0; every invariant holds. The 91 requests in flight on app1 got nginx 502s plus 1 transport error; safe to retry with the same key (verified in Phase 10) | `final_chaos.json`, `final_load_summary_chaos_run.json` |
+| Split-shipment rate at or below (Level 2: strictly below) the **printed** greedy baseline | `seed.py --reset`, `allocation_bench.py` | **PASS**: optimal **13.2 %** vs greedy **75.8 %** (500 orders via the API on the same stock); 500/500 optimal plans equal to an independent brute-force optimum; preview changed no stock | `final_allocation_bench.json` |
+
+The same five items also passed in Phase 9 and Phase 10; see those sections and the `phase9_*` / `phase10_*`
+evidence files.
+
+### C. Other live-stack verifications
+| Verification | Result | Evidence |
+|---|---|---|
+| Graceful shutdown and lease handover: 7 scenarios (`harness/graceful_shutdown.py`) | **PASS**, all 7. A stop during a delayed charged / lost payment; a lease taken over while the handler still runs (charged / lost); takeover and stop together; a 30-request burst (13 leases released, 0 connection errors); a recovery lease handed to app2 1.1 s after the stop with 9.1 s of lease left. On a fresh seed afterwards, `check_invariants.py --settled` passed. Three complete passing runs (the third during Phase 11 verification, see the note in section F) | `phase10_graceful_shutdown.json`, `final_graceful_shutdown.json`; Phase 10 section |
+| Explanation API on the live stack | **PASS**: 2 integration tests (the problem statement's W1/S7/W2 example, safety stock, errors) | part of the 281 |
+| API reference examples | Every example in `docs/API.md` captured from the running stack on 2026-11-28 | `docs/API.md` |
+| Operations: Postgres restart, payment mock down, config validation, no secrets in 167 log lines | **PASS** | Phase 10 section |
+
+### D. Performance measurements (not pass/fail; one laptop, Docker Desktop)
+| Measurement | Result | Where |
+|---|---|---|
+| Allocator in-process: normal-stock carts (1–8 lines) and the problem statement's trap pattern | p50 0.2–3.0 ms, p95 ≤ 5.4 ms | Phase 3 |
+| Allocator in-process: hardest scenario (flash sale, 8 lines) | p50 13 ms / p95 96 ms / max 348 ms; 2 of 2,700 orders not proven optimal, and labelled as such | Phase 3 |
+| Load of 5,000 checkouts at 200 in flight, through nginx from the host | ~160–213 req/s; client p50 0.66–0.81 s / p95 1.6–1.9 s. Server-side in-network p50 47–107 ms; the gap is Docker Desktop port forwarding | Phase 10, and B above |
+| Worker sizing (in-network) | 1 × 20 pool: p50 1,035 ms / p95 2,524 ms; 2 × 10: 57 / 1,667 (chosen); 4 × 10: 47 / 1,446 | Phase 10 |
+| Hot SKU: 1,500 single-unit holds on one (SKU, node) row, 200 in flight | Baseline median **137.2** holds/s; after lock-last **141.2**: within run-to-run spread (132.8–142.8), so **no gain claimed** | `final_hot_sku_baseline.json`, `final_hot_sku_lock_last.json` |
+
+### E. Not tested (and why)
+| Scenario | Why not | Mitigation |
+|---|---|---|
+| Graceful shutdown when a request outlives uvicorn's 10 s drain timeout | No handler runs that long with a 2 s payment timeout; producing it needs fault injection | Status compare-and-set makes the overlap safe; Docker grace (20 s) exceeds the drain |
+| PostgreSQL crash **during** the load, or Postgres failover | A single Postgres instance by design (HA out of scope) | A Postgres restart while idle was tested (Phase 10) |
+| Both replicas killed at once during load | Not in the DoD; covered by reasoning (DESIGN §9 #15) | Recovery depends only on Postgres state |
+| A fresh clone on a different machine, or Linux/macOS hosts | Only the development machine was available | `docker compose down -v` + `up --build` from an empty volume was verified (Phase 10); the containers are Linux |
+| Multi-hour soak, memory growth, idempotency-key table growth | Out of scope for the assessment window | Known limitation (no key clean-up job) |
+| Security testing (authentication, fuzzing) | No authentication by design; assessment system | Ports bound to 127.0.0.1 except nginx |
+
+### F. Known caveat when combining pytest and the harness
+The integration tests write their own prefixed data and leave payment records in the mock's ledger. Checked on
+2026-11-28: right after a pytest run, `check_invariants.py` failed "money: no charge without a matching order"
+(1,325 leftover test charges). After `seed.py --reset`, running the scenarios and then checking: all checks
+pass. Always reseed before a harness run; the documented flow does.
+
+During Phase 11 verification, `graceful_shutdown.py --help` **ran the scenarios**, because the script had no
+argument parser. All 7 passed (`final_graceful_shutdown.json`) and no data was left behind (0 `GS-` rows). The
+script now parses its arguments, so `--help` only prints usage (verified: exit 0, no container restarted).
+Harness self-tests afterwards: 9 passed.
 ## Phase 2 — Infrastructure (2026-11-27)
 
 Environment: Windows 11, Docker 28.3.2, Compose v2.38.2, images `postgres:16-alpine` (16.16),

@@ -1,0 +1,37 @@
+{
+  "records_in_results": 5000,
+  "completed_records": 5000,
+  "excluded_not_application_answers": {},
+  "replayed": 500,
+  "original_status_mix": {
+    "409": 433,
+    "201": 48,
+    "402": 11,
+    "202": 8
+  },
+  "identical_status_and_body": 500,
+  "flagged_idempotent_replayed": 500,
+  "mismatches": [],
+  "footprint_before": {
+    "orders": 589,
+    "reservations": 589,
+    "idempotency_keys": 5000,
+    "sold": 1200,
+    "reserved": 0,
+    "available": 170,
+    "provider_records": 589,
+    "provider_held_minor": "3403200"
+  },
+  "footprint_after": {
+    "orders": 589,
+    "reservations": 589,
+    "idempotency_keys": 5000,
+    "sold": 1200,
+    "reserved": 0,
+    "available": 170,
+    "provider_records": 589,
+    "provider_held_minor": "3403200"
+  },
+  "no_new_orders_charges_or_stock_movement": true,
+  "ok": true
+}
