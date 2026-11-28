@@ -65,7 +65,17 @@ def test_operational_settings_are_read_from_the_environment():
 def test_process_actor_is_unique_per_worker_process():
     actor = process_actor("app1", "recovery")
     assert actor.startswith("app1:") and actor.endswith("/recovery")
-    assert actor.split(":")[1].split("/")[0] == str(__import__("os").getpid())
+    pid, incarnation = actor.split(":")[1].split("/")[0].split("-")
+    assert pid == str(__import__("os").getpid()) and len(incarnation) == 6
+    # Stable within the process (checkout and recovery actors of one process share it) ...
+    assert process_actor("app1", "checkout") == actor.replace("/recovery", "/checkout")
+
+
+def test_a_restarted_process_with_a_reused_pid_gets_a_new_lease_owner_name(monkeypatch):
+    import inventory.config as config
+    before = process_actor("app1", "recovery")
+    monkeypatch.setattr(config, "_INCARNATIONS", {})          # what a fresh process with the same pid starts with
+    assert process_actor("app1", "recovery") != before
 
 
 def test_replica_id_falls_back_to_hostname():

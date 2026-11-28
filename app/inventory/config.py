@@ -6,6 +6,7 @@ Business settings are added by the phases that use them (Phase 4: reservations, 
 from __future__ import annotations
 
 import os
+import secrets
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -140,9 +141,16 @@ class Settings:
         ).validate()
 
 
+_INCARNATIONS: dict[int, str] = {}
+
+
 def process_actor(replica_id: str, component: str) -> str:
-    """Identity of one worker process for leases and order history, e.g. "app1:7/recovery".
+    """Identity of one worker process for leases and order history, e.g. "app1:7-3fa9c1/recovery".
 
     A replica may run several uvicorn worker processes (WEB_CONCURRENCY). Leases are owned per process, so
-    one process never backs off or releases a lease that a sibling process in the same container holds."""
-    return f"{replica_id}:{os.getpid()}/{component}"
+    one process never backs off or releases a lease that a sibling process in the same container holds.
+    The pid alone is not enough: a restarted container reuses the same pids, so the random per-process
+    incarnation keeps a new process from sharing a lease-owner name with the dead one it replaces."""
+    pid = os.getpid()
+    incarnation = _INCARNATIONS.setdefault(pid, secrets.token_hex(3))   # keyed by pid: a fork gets its own
+    return f"{replica_id}:{pid}-{incarnation}/{component}"

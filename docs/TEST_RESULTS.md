@@ -435,3 +435,26 @@ Before / after on the reviewer's path (host → nginx :8080, `python harness/loa
 | Config without code change | `RESERVATION_TTL_SECONDS=120` → `app.started` shows 120; restored to 300 |
 | Unsafe config | `SAGA_LEASE_SECONDS=1` → startup fails with `ConfigError … must exceed PAYMENT_TIMEOUT_SECONDS` |
 | Pool under load | `/healthz` per-process figures used for the table above; no pool timeouts in any run |
+### Graceful shutdown and lease handover — focused verification (2026-11-28)
+
+`python harness/graceful_shutdown.py` (live stack; checkouts sent directly to app1 :8001; evidence
+`docs/evidence/phase10_graceful_shutdown.json`). Every scenario checks: final status agrees with the provider's money,
+one final transition, an unbroken transition chain, one order per key, held stock fully sold or returned, and a
+replay through app2 byte-identical to the client's first answer.
+
+| Scenario | Client answer → final | Who decided after the handover |
+|---|---|---|
+| `docker compose stop app1` while a charged payment is delayed | 202 → CONFIRMED (sold 1) | app2 recovery: query CHARGED → PAID → CONFIRMED |
+| Same, payment never reached the provider | 202 → PAYMENT_FAILED (stock back) | app2 recovery: NOT_FOUND → VOIDING (tombstone) → PAYMENT_FAILED |
+| Lease expired while app1's handler still waits on a charged payment | 201 → CONFIRMED | recovery confirmed it; the live handler's `mark_unknown` was `Superseded` and it returned the stored 201 |
+| Same, lost payment | 402 → PAYMENT_FAILED | recovery voided; the live handler returned the stored 402 |
+| Lease expired **and** graceful stop together | 201 → CONFIRMED | as above; stop took 2.4 s |
+| 30 mixed checkouts in flight, then stop | 18 CONFIRMED, 6 DECLINED, 6 FAILED; 0 connection errors | app1 released 13 leases at shutdown; all settled, stock conserved |
+| app1's recovery holds a back-off lease (provider down), then graceful stop | 202 → PAYMENT_FAILED | owning process logged `released 1 order lease(s)`; app2 finished 1.1 s after the stop with 9.1 s of lease left |
+
+Fixes made: (1) lease-owner names were `replica:pid`, and a restarted container reuses pids (always 8 and 9), so a
+new process got the same owner name as the dead one; now `replica:pid-<random>` per process
+(`config.process_actor`, test `test_a_restarted_process_with_a_reused_pid_gets_a_new_lease_owner_name`).
+(2) Docker's default 10 s stop grace equalled uvicorn's 10 s graceful wait, so a request using its full 10 s
+would be SIGKILLed before the lease hand-off; `stop_grace_period: 20s` on both replicas. Full suite afterwards:
+281 passed; harness self-tests 9 passed; `check_invariants.py --settled` after the scenarios on a fresh seed: pass.

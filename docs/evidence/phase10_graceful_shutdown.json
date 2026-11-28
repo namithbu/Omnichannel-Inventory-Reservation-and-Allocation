@@ -1,0 +1,848 @@
+[
+  {
+    "scenario": "stop during delayed payment that was charged",
+    "action": "stop",
+    "requests": 1,
+    "client_wall_s": 2.78,
+    "stop_s": 2.46,
+    "stop_rc": 0,
+    "app1_shutdown_log": [
+      "pid 8: Shutting down",
+      "pid 9: Shutting down",
+      "pid 8: Waiting for connections to close. (CTRL+C to force quit)",
+      "pid 9: Waiting for application shutdown.",
+      "pid 9: released 0 order lease(s) on shutdown",
+      "pid 9: replica app1 worker stopped",
+      "pid 8: Waiting for application shutdown.",
+      "pid 8: released 0 order lease(s) on shutdown",
+      "pid 8: replica app1 worker stopped"
+    ],
+    "facts": [
+      {
+        "key": "GS-17ab11-0",
+        "order_id": "7fdca5e0-de87-4ed5-bc53-c2d5db5a9c56",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-1c2452/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-1c2452/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:8-93dab4/recovery",
+          "PAID->CONFIRMED by app2:8-93dab4/recovery"
+        ]
+      }
+    ],
+    "stock": [
+      6,
+      5,
+      0,
+      1
+    ],
+    "problems": [],
+    "ok": true
+  },
+  {
+    "scenario": "stop during delayed payment that never reached the provider",
+    "action": "stop",
+    "requests": 1,
+    "client_wall_s": 2.54,
+    "stop_s": 2.29,
+    "stop_rc": 0,
+    "app1_shutdown_log": [
+      "pid 8: Shutting down",
+      "pid 9: Shutting down",
+      "pid 8: Waiting for application shutdown.",
+      "pid 8: released 0 order lease(s) on shutdown",
+      "pid 8: replica app1 worker stopped",
+      "pid 9: Waiting for connections to close. (CTRL+C to force quit)",
+      "pid 9: Waiting for application shutdown.",
+      "pid 9: released 0 order lease(s) on shutdown",
+      "pid 9: replica app1 worker stopped"
+    ],
+    "facts": [
+      {
+        "key": "GS-849005-0",
+        "order_id": "050cbc0e-ae87-4965-ab04-691cdc4084cd",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-10435c/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-10435c/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:9-08b733/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:9-08b733/recovery"
+        ]
+      }
+    ],
+    "stock": [
+      6,
+      6,
+      0,
+      0
+    ],
+    "problems": [],
+    "ok": true
+  },
+  {
+    "scenario": "lease taken over while the handler waits on a charged payment",
+    "action": "steal",
+    "requests": 1,
+    "client_wall_s": 2.24,
+    "stolen": 1,
+    "app1_shutdown_log": [],
+    "facts": [
+      {
+        "key": "GS-f26518-0",
+        "order_id": "2aa47b01-643b-4893-9d7a-b83ba8ecf17f",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-11e0bd/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-c604b0/recovery",
+          "PAYMENT_UNKNOWN->PAID by app1:8-c604b0/recovery",
+          "PAID->CONFIRMED by app1:8-c604b0/recovery"
+        ]
+      }
+    ],
+    "stock": [
+      6,
+      5,
+      0,
+      1
+    ],
+    "problems": [],
+    "ok": true
+  },
+  {
+    "scenario": "lease taken over while the handler waits on a lost payment",
+    "action": "steal",
+    "requests": 1,
+    "client_wall_s": 2.27,
+    "stolen": 1,
+    "app1_shutdown_log": [],
+    "facts": [
+      {
+        "key": "GS-00ab67-0",
+        "order_id": "e733150d-239c-4459-aada-400e6e09d7bf",
+        "client_code": 402,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-11e0bd/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-11e0bd/recovery",
+          "PAYMENT_UNKNOWN->VOIDING by app1:9-11e0bd/recovery",
+          "VOIDING->PAYMENT_FAILED by app1:9-11e0bd/recovery"
+        ]
+      }
+    ],
+    "stock": [
+      6,
+      6,
+      0,
+      0
+    ],
+    "problems": [],
+    "ok": true
+  },
+  {
+    "scenario": "lease taken over AND graceful stop, charged payment",
+    "action": "both",
+    "requests": 1,
+    "client_wall_s": 2.6,
+    "stolen": 1,
+    "stop_s": 2.32,
+    "stop_rc": 0,
+    "app1_shutdown_log": [
+      "pid 9: Shutting down",
+      "pid 8: Shutting down",
+      "pid 9: Waiting for connections to close. (CTRL+C to force quit)",
+      "pid 8: Waiting for application shutdown.",
+      "pid 8: released 0 order lease(s) on shutdown",
+      "pid 8: replica app1 worker stopped",
+      "pid 9: Waiting for application shutdown.",
+      "pid 9: released 0 order lease(s) on shutdown",
+      "pid 9: replica app1 worker stopped"
+    ],
+    "facts": [
+      {
+        "key": "GS-64c667-0",
+        "order_id": "c75f038c-8431-4bb1-99cd-90ce6fcaa233",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-11e0bd/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-c604b0/recovery",
+          "PAYMENT_UNKNOWN->PAID by app1:8-c604b0/recovery",
+          "PAID->CONFIRMED by app1:8-c604b0/recovery"
+        ]
+      }
+    ],
+    "stock": [
+      6,
+      5,
+      0,
+      1
+    ],
+    "problems": [],
+    "ok": true
+  },
+  {
+    "scenario": "stop with 30 mixed checkouts in flight",
+    "action": "burst",
+    "requests": 30,
+    "client_wall_s": 4.71,
+    "stop_s": 2.55,
+    "stop_rc": 0,
+    "app1_shutdown_log": [
+      "pid 9: Shutting down",
+      "pid 8: Shutting down",
+      "pid 9: Waiting for connections to close. (CTRL+C to force quit)",
+      "pid 8: Waiting for connections to close. (CTRL+C to force quit)",
+      "pid 9: Waiting for application shutdown.",
+      "pid 9: released 8 order lease(s) on shutdown",
+      "pid 9: replica app1 worker stopped",
+      "pid 8: Waiting for application shutdown.",
+      "pid 8: released 0 order lease(s) on shutdown",
+      "pid 8: replica app1 worker stopped"
+    ],
+    "facts": [
+      {
+        "key": "GS-1fe626-0",
+        "order_id": "2d0a8f85-0ddf-4688-a90d-ca3b5fdec0cd",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-8270b7/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:9-08b733/recovery",
+          "PAID->CONFIRMED by app2:9-08b733/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-1",
+        "order_id": "43e2500e-55a8-45b6-84f9-47ea599e2790",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAID by app1:8-e7382e/checkout",
+          "PAID->CONFIRMED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-2",
+        "order_id": "f3cd2e67-c793-4f5b-9a29-4b3617c298eb",
+        "client_code": 402,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_DECLINED",
+        "provider": [
+          "DECLINED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_DECLINED by app1:9-8270b7/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-3",
+        "order_id": "8c1e2835-852f-436d-a256-78d9a3259ba9",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:9-08b733/recovery",
+          "PAID->CONFIRMED by app2:9-08b733/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-4",
+        "order_id": "bea740dd-24b3-4ba3-94da-09918b200c51",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:8-93dab4/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:8-93dab4/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-5",
+        "order_id": "9622fb5d-368e-4f0d-a09d-30e104bcadaf",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAID by app1:8-e7382e/checkout",
+          "PAID->CONFIRMED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-6",
+        "order_id": "3b6549c9-f23d-439c-9743-802e912a800e",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAID by app1:8-e7382e/checkout",
+          "PAID->CONFIRMED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-7",
+        "order_id": "9e7bc5f3-cb90-4933-ad7c-5722261b96c7",
+        "client_code": 402,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_DECLINED",
+        "provider": [
+          "DECLINED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_DECLINED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-8",
+        "order_id": "e45cd19e-0446-4d44-b3a0-5548e8f74d43",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-8270b7/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:8-93dab4/recovery",
+          "PAID->CONFIRMED by app2:8-93dab4/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-9",
+        "order_id": "c6d69845-5612-46e7-aefb-4114c1c50c35",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:8-93dab4/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:8-93dab4/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-10",
+        "order_id": "9ca8efaa-b813-416b-8cd9-5fb32857a780",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAID by app1:8-e7382e/checkout",
+          "PAID->CONFIRMED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-11",
+        "order_id": "c29d15ea-cb04-4b0d-a7d0-c315ac2267d1",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAID by app1:9-8270b7/checkout",
+          "PAID->CONFIRMED by app1:9-8270b7/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-12",
+        "order_id": "9891c8cb-c5d5-4397-b594-3d44aa641a15",
+        "client_code": 402,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_DECLINED",
+        "provider": [
+          "DECLINED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_DECLINED by app1:9-8270b7/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-13",
+        "order_id": "abd87de3-d6a4-45fd-ab88-fe791722115b",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:8-93dab4/recovery",
+          "PAID->CONFIRMED by app2:8-93dab4/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-14",
+        "order_id": "ffb083a4-fcfb-45c6-8f5a-04ea3f74e9dc",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:9-08b733/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:9-08b733/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-15",
+        "order_id": "89378147-899f-46eb-928f-456b8e4c3d58",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:9-08b733/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:9-08b733/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-16",
+        "order_id": "175420bf-0083-4f93-9fa7-f7c95d9b8c03",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAID by app1:9-8270b7/checkout",
+          "PAID->CONFIRMED by app1:9-8270b7/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-17",
+        "order_id": "32c3e57d-3ce9-4967-9c32-bdfb53484ba1",
+        "client_code": 402,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_DECLINED",
+        "provider": [
+          "DECLINED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_DECLINED by app1:9-8270b7/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-18",
+        "order_id": "ae923d37-227e-42ca-bcc3-fa8371c656e7",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:9-08b733/recovery",
+          "PAID->CONFIRMED by app2:9-08b733/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-19",
+        "order_id": "15a9cf2b-012b-4abb-ade7-64a77424c601",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-8270b7/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:8-93dab4/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:8-93dab4/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-20",
+        "order_id": "7b2e380e-29c0-4966-9b42-14cc132cc21e",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAID by app1:8-e7382e/checkout",
+          "PAID->CONFIRMED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-21",
+        "order_id": "f8923a7f-d6ba-4e00-a5e6-7a156c58856e",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAID by app1:9-8270b7/checkout",
+          "PAID->CONFIRMED by app1:9-8270b7/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-22",
+        "order_id": "96351bd1-9872-4899-83c8-4bc336273ca3",
+        "client_code": 402,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_DECLINED",
+        "provider": [
+          "DECLINED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_DECLINED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-23",
+        "order_id": "d4a31656-98cd-4501-828b-92ed950b3247",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-8270b7/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:8-93dab4/recovery",
+          "PAID->CONFIRMED by app2:8-93dab4/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-24",
+        "order_id": "e01f202b-81fb-49c4-b610-91c763d2a72b",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-8270b7/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:9-08b733/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:9-08b733/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-25",
+        "order_id": "ecf18090-ff7c-4b5d-9b2e-03e0d7322985",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAID by app1:9-8270b7/checkout",
+          "PAID->CONFIRMED by app1:9-8270b7/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-26",
+        "order_id": "665488dd-2007-4c44-977c-b24f96ce0af3",
+        "client_code": 201,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAID by app1:8-e7382e/checkout",
+          "PAID->CONFIRMED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-27",
+        "order_id": "57917951-511b-4917-abf6-edcc69641ec9",
+        "client_code": 402,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_DECLINED",
+        "provider": [
+          "DECLINED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_DECLINED by app1:8-e7382e/checkout"
+        ]
+      },
+      {
+        "key": "GS-1fe626-28",
+        "order_id": "006775e2-641e-4bfd-9dc4-56643731d0f0",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "CONFIRMED",
+        "provider": [
+          "CHARGED",
+          true,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-e7382e/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-e7382e/checkout",
+          "PAYMENT_UNKNOWN->PAID by app2:9-08b733/recovery",
+          "PAID->CONFIRMED by app2:9-08b733/recovery"
+        ]
+      },
+      {
+        "key": "GS-1fe626-29",
+        "order_id": "5b40e886-89fd-4e18-ab1f-b2663e4c32ed",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:9-8270b7/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:9-8270b7/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:9-08b733/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:9-08b733/recovery"
+        ]
+      }
+    ],
+    "stock": [
+      35,
+      18,
+      0,
+      17
+    ],
+    "problems": [],
+    "ok": true
+  },
+  {
+    "scenario": "graceful stop hands app1's recovery lease to app2 at once",
+    "action": "handover",
+    "requests": 1,
+    "lease_owner_at_stop": "app1:8-5242bc/recovery",
+    "lease_seconds_left_at_stop": 9.4,
+    "stop_s": 0.85,
+    "final_after_s": 1.43,
+    "released": 1,
+    "app1_shutdown_log": [
+      "pid 8: Shutting down",
+      "pid 9: Shutting down",
+      "pid 9: Waiting for application shutdown.",
+      "pid 8: Waiting for application shutdown.",
+      "pid 9: released 0 order lease(s) on shutdown",
+      "pid 9: replica app1 worker stopped",
+      "pid 8: released 1 order lease(s) on shutdown",
+      "pid 8: replica app1 worker stopped"
+    ],
+    "facts": [
+      {
+        "key": "GS-0b21e1-0",
+        "order_id": "92d1b165-f61b-4f8d-9dac-e562b61e567f",
+        "client_code": 202,
+        "client_replica": "app1",
+        "client_error": null,
+        "status": "PAYMENT_FAILED",
+        "provider": [
+          "VOIDED",
+          false,
+          false
+        ],
+        "history": [
+          "None->PAYMENT_PENDING by app1:8-5242bc/checkout",
+          "PAYMENT_PENDING->PAYMENT_UNKNOWN by app1:8-5242bc/checkout",
+          "PAYMENT_UNKNOWN->VOIDING by app2:8-d026b0/recovery",
+          "VOIDING->PAYMENT_FAILED by app2:8-d026b0/recovery"
+        ]
+      }
+    ],
+    "stock": [
+      3,
+      3,
+      0,
+      0
+    ],
+    "problems": [],
+    "ok": true
+  }
+]

@@ -38,6 +38,10 @@ x-app: &app
     context: ./app
     target: runtime
   restart: unless-stopped
+  # SIGTERM -> uvicorn waits up to 10 s (--timeout-graceful-shutdown) for in-flight requests, THEN runs the
+  # lifespan shutdown that hands this process's order leases to the other replica. Docker's default 10 s
+  # grace would SIGKILL first whenever a request used its full 10 s; 20 s leaves room for both steps.
+  stop_grace_period: 20s
   depends_on:
     postgres:
       condition: service_healthy
