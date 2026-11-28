@@ -1,6 +1,6 @@
 # P1 — Omnichannel Inventory Reservation and Allocation
 
-Aptos Intern Hiring 2027 coding assessment, problem P1. This is an inventory engine that holds stock for shopping
+Problem P1. This is an inventory engine that holds stock for shopping
 carts, runs checkout as a crash-safe saga against an unreliable payment provider, and ships each order from the
 fewest fulfilment nodes. It runs as two replicas behind a load balancer, and either replica can be killed at any
 moment.
@@ -107,8 +107,7 @@ runs on Windows or Linux.
 The replicas share no memory and coordinate only through Postgres: row locks, compare-and-set state changes,
 unique constraints and `SKIP LOCKED` work queues. There is no Redis and no message broker.
 
-[`docs/DESIGN.md`](docs/DESIGN.md) §2–§7 explain why, and the 2-page summary is
-[`docs/DESIGN_BRIEF.md`](docs/DESIGN_BRIEF.md).
+ 
 
 ## 5. Repository layout
 
