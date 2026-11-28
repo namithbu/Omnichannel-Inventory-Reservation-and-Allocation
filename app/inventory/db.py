@@ -20,6 +20,7 @@ from psycopg import AsyncConnection, errors
 from psycopg_pool import AsyncConnectionPool
 
 from inventory.config import Settings
+from inventory.logs import begin_tx_events, end_tx_events
 
 log = logging.getLogger(__name__)
 
@@ -43,10 +44,10 @@ def create_pool(settings: Settings) -> AsyncConnectionPool:
         kwargs={
             "autocommit": True,
             "application_name": settings.replica_id,
-            "connect_timeout": 5,
+            "connect_timeout": settings.db_connect_timeout_s,
             "options": f"-c statement_timeout={settings.db_statement_timeout_ms}",
         },
-        timeout=5.0,  # max wait for a free connection before PoolTimeout
+        timeout=settings.db_pool_timeout_s,  # max wait for a free connection before PoolTimeout
         # Verify a connection before handing it out. Without this, after a database restart every pooled
         # connection is dead and the next few requests fail one by one while the pool discards them.
         check=AsyncConnectionPool.check_connection,
@@ -68,10 +69,14 @@ async def run_tx(
     because the failed transaction was rolled back.
     """
     for attempt in range(1, attempts + 1):
+        token = begin_tx_events()          # events logged by fn are held until the commit succeeds
+        committed = False
         try:
             async with pool.connection() as conn:
                 async with conn.transaction():
-                    return await fn(conn)
+                    result = await fn(conn)
+            committed = True
+            return result
         except RETRYABLE_ERRORS as exc:
             if attempt == attempts:
                 log.error("transaction failed after %d attempts: %s", attempts, type(exc).__name__)
@@ -80,6 +85,8 @@ async def run_tx(
             log.warning("transaction attempt %d hit %s; retrying in %.3fs",
                         attempt, type(exc).__name__, delay)
             await asyncio.sleep(delay)
+        finally:
+            end_tx_events(token, committed)
     raise AssertionError("unreachable")  # the loop always returns or raises
 
 

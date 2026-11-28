@@ -718,6 +718,9 @@ rejected by Postgres) and always show current table state, never a stored idempo
 | `SAGA_LEASE_SECONDS` | 10 | ownership of an order in progress |
 | `UNKNOWN_DEADLINE_SECONDS` | 60 | when unknown payments are voided |
 | `PAYMENT_URL` / `SAGA_INTERVAL_SECONDS` / `SAGA_BATCH_SIZE` | `http://payment-mock:8000` / 1 / 20 | provider address; recovery worker cadence and batch |
+| `WEB_CONCURRENCY` / `DB_POOL_MIN` / `DB_POOL_MAX` | 2 / 2 / 10 | uvicorn worker processes per replica; pool size **per worker process** (budget 2 × 2 × 10 = 40 connections) |
+| `DB_POOL_TIMEOUT_SECONDS` / `DB_CONNECT_TIMEOUT_SECONDS` / `DB_STATEMENT_TIMEOUT_MS` | 5 / 5 / 10000 | wait for a pooled connection (then 503); connect; per statement |
+| `LOG_LEVEL` / `LOG_FORMAT` | INFO / json | structured JSON logs (one object per line) or text for local runs |
 | `FAULT_INJECTION` | off | test-only: honour `X-Fault: after_order_created / after_charge / after_paid` by SIGKILLing the process at that step. Never set in compose |
 | `SWEEP_INTERVAL_SECONDS` / batch | 1 / 100 | expiry sweeper |
 | `IDEMPOTENCY_WAIT_SECONDS` | 10 | how long a duplicate waits |
@@ -811,3 +814,5 @@ Phase 10 Hardening   →   Phase 11 README + final design   →   Phase 12 clean
 | 2026-11-27 | Phase 7: checkout saga and recovery worker implemented as in §4.2/§6.2/H2/H4. Changes: duplicates of a key whose order is still being recovered get `409 REQUEST_IN_PROGRESS` instead of a stored `202` (§7.3); the final `402 PAYMENT_FAILED` is stored when the order enters `VOIDING` (the outcome is decided there); migration 003 indexes `idempotency_keys(order_id)` | A client that never received an answer should get the real outcome on retry, not a frozen "unknown"; the worker stores responses by order id |
 | 2026-11-27 | Phase 8: read endpoints and preview contracts detailed (§10); reads use a read-only repeatable-read snapshot | A response combining reservation, order and shipments must not mix states from before and after a saga step; read-only makes accidental writes impossible |
 | 2026-11-27 | Phase 9: uvicorn keep-alive (75 s) set longer than nginx's upstream keep-alive (60 s) | The harness load run found a 502 from nginx reusing an upstream connection uvicorn was closing |
+| 2026-11-28 | Phase 10: each replica runs `WEB_CONCURRENCY` (default 2) worker processes; lease owner / order-history actor is per process (`app1:<pid>/checkout`); a stopping process releases its order leases | Measured: one process per replica queued ~99 % of connection checkouts behind a saturated event loop. Per-process actors keep one process from backing off or releasing a sibling's lease |
+| 2026-11-28 | Phase 10: error contract — `500 INTEGRITY_VIOLATION` (constraint fired: a defect, logged at ERROR with SQLSTATE/constraint/table), `503 DATABASE_CONFLICT` (deadlock/serialization after retries), `503 DATABASE_UNAVAILABLE`, `500 INTERNAL_ERROR`; transition logs are emitted only after their transaction commits | A constraint violation is never a client error; logs must never show a transition that rolled back |

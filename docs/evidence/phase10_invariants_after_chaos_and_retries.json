@@ -1,0 +1,139 @@
+{
+  "settled_mode": true,
+  "ok": true,
+  "stock_totals": {
+    "initial": 1370,
+    "available": 195,
+    "reserved": 0,
+    "sold": 1175,
+    "safety": 170
+  },
+  "orders_by_status": {
+    "CONFIRMED": 506,
+    "PAYMENT_FAILED": 16,
+    "PAYMENT_DECLINED": 90
+  },
+  "reservations_by_status": {
+    "EXPIRED": 60,
+    "CONSUMED": 506,
+    "RELEASED": 106
+  },
+  "checks": [
+    {
+      "check": "conservation: sold + reserved + available = initial",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "no node below safety stock",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "no negative quantities",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "reserved = units held by active reservations",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "sold = units in shipments",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "every shipment line has a stock row at its node",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "at most one order per reservation",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "at most one order per idempotency key",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "shipments only for CONFIRMED orders",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "every CONFIRMED order ships exactly its reserved lines",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "CONFIRMED orders have shipments, and reservations are CONSUMED",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "settled: reserved stock = 0",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "settled: no HELD / CHECKING_OUT reservation",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "settled: no order mid-saga",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "money: every CONFIRMED order is charged exactly its amount",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "money: declined / failed orders hold no money",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "money: no charge without a matching order",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    },
+    {
+      "check": "money: provider total held = sum of CONFIRMED orders (settled)",
+      "ok": true,
+      "violations": 0,
+      "examples": []
+    }
+  ],
+  "settle": {
+    "settled_within_timeout": true,
+    "last_state": {
+      "active_orders": 0,
+      "held_or_checking_out": 0,
+      "reserved_units": 0
+    }
+  }
+}

@@ -10,12 +10,15 @@ would turn a partial outage into a total one.
 from __future__ import annotations
 
 import logging
+import os
 
 import psycopg
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from psycopg import errors
 from psycopg_pool import PoolTimeout
+
+from inventory.logs import event
 
 log = logging.getLogger(__name__)
 
@@ -35,14 +38,29 @@ async def healthz(request: Request) -> JSONResponse:
     except errors.UndefinedTable:
         return _unavailable(body, db="ok", reason="schema_not_migrated")
     except (PoolTimeout, psycopg.OperationalError) as exc:
-        log.warning("health check: database unreachable (%s)", type(exc).__name__)
+        event(log, "health.db_unreachable", "health check: database unreachable", logging.WARNING,
+              error_class=type(exc).__name__)
         return _unavailable(body, db="unreachable", reason=type(exc).__name__)
 
-    body.update(database=database, schema_version=schema_version)
+    body.update(database=database, schema_version=schema_version, pool=pool_stats(state.pool))
     # Zero-padded versions compare correctly as strings. A newer schema is accepted (additive migrations).
     if schema_version is None or schema_version < state.expected_schema:
         return _unavailable(body, db="ok", reason="schema_behind_code")
     return JSONResponse(status_code=200, content={"status": "ok", "db": "ok", **body})
+
+
+def pool_stats(pool) -> dict:
+    """Connection-pool figures for THIS worker process (cumulative since start): how many connections exist,
+    how many are idle, how many requests are queued right now, and the total time requests spent waiting."""
+    s = pool.get_stats()
+    return {
+        "pid": os.getpid(),
+        "size": s.get("pool_size", 0), "max": s.get("pool_max", 0), "idle": s.get("pool_available", 0),
+        "waiting_now": s.get("requests_waiting", 0),
+        "requests": s.get("requests_num", 0), "requests_queued": s.get("requests_queued", 0),
+        "wait_ms_total": s.get("requests_wait_ms", 0), "timeouts": s.get("requests_errors", 0),
+        "connections_lost": s.get("connections_lost", 0),
+    }
 
 
 def _unavailable(body: dict, *, db: str, reason: str) -> JSONResponse:

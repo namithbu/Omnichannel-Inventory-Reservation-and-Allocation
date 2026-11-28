@@ -5,7 +5,6 @@ Business settings are added by the phases that use them (Phase 4: reservations, 
 """
 from __future__ import annotations
 
-import logging
 import os
 import socket
 from collections.abc import Mapping
@@ -46,6 +45,13 @@ def _float(env: Mapping[str, str], name: str, default: float, minimum: float) ->
     return value
 
 
+def _choice(env: Mapping[str, str], name: str, allowed: tuple[str, ...], default: str) -> str:
+    value = (env.get(name) or default).lower()
+    if value not in allowed:
+        raise ConfigError(f"{name} must be one of {allowed}, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     replica_id: str
@@ -72,6 +78,22 @@ class Settings:
     saga_interval_s: float = 1.0
     saga_batch_size: int = 20
     fault_injection: bool = False      # test-only: honours the X-Fault header (never enabled in compose)
+    # Operations (Phase 10)
+    log_format: str = "json"           # json | text
+    db_pool_timeout_s: float = 5.0     # max wait for a pooled connection before 503 DATABASE_UNAVAILABLE
+    db_connect_timeout_s: int = 5
+
+    def validate(self) -> Settings:
+        """Cross-field rules: combinations that would quietly break the saga or idempotency guarantees."""
+        if self.saga_lease_s <= self.payment_timeout_s:
+            raise ConfigError(f"SAGA_LEASE_SECONDS ({self.saga_lease_s}) must exceed PAYMENT_TIMEOUT_SECONDS "
+                              f"({self.payment_timeout_s}): otherwise recovery takes over a live checkout mid-charge")
+        if self.idempotency_lease_s <= self.payment_timeout_s:
+            raise ConfigError(f"IDEMPOTENCY_LEASE_SECONDS ({self.idempotency_lease_s}) must exceed "
+                              f"PAYMENT_TIMEOUT_SECONDS ({self.payment_timeout_s})")
+        # (No TTL-vs-payment-timeout rule: checkout moves a reservation to CHECKING_OUT before it charges, so
+        #  the hold's TTL never runs during a payment call.)
+        return self
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -112,13 +134,15 @@ class Settings:
             saga_interval_s=_float(env, "SAGA_INTERVAL_SECONDS", default=1.0, minimum=0.05),
             saga_batch_size=_int(env, "SAGA_BATCH_SIZE", default=20, minimum=1),
             fault_injection=env.get("FAULT_INJECTION", "").lower() in ("1", "true", "yes"),
-        )
+            log_format=_choice(env, "LOG_FORMAT", ("json", "text"), "json"),
+            db_pool_timeout_s=_float(env, "DB_POOL_TIMEOUT_SECONDS", default=5.0, minimum=0.1),
+            db_connect_timeout_s=_int(env, "DB_CONNECT_TIMEOUT_SECONDS", default=5, minimum=1),
+        ).validate()
 
 
-def configure_logging(level: str, replica_id: str) -> None:
-    """One line per event, tagged with the replica, so interleaved logs from both replicas stay readable."""
-    logging.basicConfig(
-        level=level,
-        format=f"%(asctime)s %(levelname)s [{replica_id}] %(name)s: %(message)s",
-        force=True,
-    )
+def process_actor(replica_id: str, component: str) -> str:
+    """Identity of one worker process for leases and order history, e.g. "app1:7/recovery".
+
+    A replica may run several uvicorn worker processes (WEB_CONCURRENCY). Leases are owned per process, so
+    one process never backs off or releases a lease that a sibling process in the same container holds."""
+    return f"{replica_id}:{os.getpid()}/{component}"

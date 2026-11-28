@@ -30,6 +30,8 @@ from inventory.checkout import (
     mark_unknown_after_crash,
 )
 from inventory.db import run_tx
+from inventory.errors import log_worker_failure
+from inventory.logs import event
 from inventory.payments import QueryResult, VoidResult
 
 log = logging.getLogger(__name__)
@@ -119,6 +121,15 @@ async def _back_off(ctx: SagaContext, order_id: uuid.UUID, attempts: int) -> Non
                            "WHERE order_id = %s AND lease_owner = %s", (delay, order_id, ctx.actor))
 
 
+async def release_own_leases(pool, actors: tuple[str, ...]) -> int:
+    """On graceful shutdown: expire the leases this process holds, so another process resumes them at once."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "UPDATE orders SET lease_until = now() WHERE lease_owner = ANY(%s) AND status = ANY(%s) "
+            "AND lease_until > now()", (list(actors), list(ACTIVE_STATUSES)))
+        return cur.rowcount
+
+
 async def recover_once(ctx: SagaContext) -> list[str]:
     """One pass: claim a batch and recover the orders concurrently. Returns one outcome per claimed order."""
     claimed = await claim_due(ctx)
@@ -126,13 +137,15 @@ async def recover_once(ctx: SagaContext) -> list[str]:
         return []
     results = await asyncio.gather(*[recover(ctx, *row) for row in claimed], return_exceptions=True)
     outcomes = []
-    for (order_id, status, _, _), result in zip(claimed, results):
+    for (order_id, status, _, attempts), result in zip(claimed, results):
         if isinstance(result, BaseException):
             # The lease expires and the order is retried (here or on another replica).
-            log.warning("recovery of order %s (%s) failed: %s: %s", order_id, status, type(result).__name__, result)
+            log_worker_failure(log, "recovery", result, ctx.settings.saga_lease_s, order_id=order_id,
+                               status=status, actor=ctx.actor)
             outcomes.append(f"error: {type(result).__name__}")
         else:
-            log.info("recovered order %s from %s: %s", order_id, status, result)
+            event(log, "recovery.outcome", f"recovered order from {status}: {result}", order_id=order_id,
+                  status=status, outcome=result, attempt=attempts, actor=ctx.actor)
             outcomes.append(result)
     return outcomes
 
@@ -148,7 +161,7 @@ async def run_saga_worker(ctx: SagaContext) -> None:
             raise
         except Exception as exc:  # noqa: BLE001 - a background loop must survive any failure
             delay = min(max(delay, s.saga_interval_s) * 2, 30.0)
-            log.warning("recovery pass failed (%s: %s); retrying in %.1fs", type(exc).__name__, exc, delay)
+            log_worker_failure(log, "recovery", exc, delay, actor=ctx.actor)
             await asyncio.sleep(delay)
             continue
         delay = s.saga_interval_s

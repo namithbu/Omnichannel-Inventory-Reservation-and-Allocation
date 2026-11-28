@@ -1,6 +1,6 @@
 import pytest
 
-from inventory.config import ConfigError, Settings
+from inventory.config import ConfigError, Settings, process_actor
 
 BASE = {"DATABASE_URL": "postgresql://u:p@db/x", "REPLICA_ID": "app1"}
 
@@ -43,6 +43,29 @@ def test_reservation_settings_are_read_and_validated():
         Settings.from_env({**BASE, "SWEEP_INTERVAL_SECONDS": "soon"})
     with pytest.raises(ConfigError, match="RESERVATION_TTL_SECONDS"):
         Settings.from_env({**BASE, "RESERVATION_TTL_SECONDS": "0"})
+
+
+@pytest.mark.parametrize("env, message", [
+    ({"SAGA_LEASE_SECONDS": "2", "PAYMENT_TIMEOUT_SECONDS": "2"}, "SAGA_LEASE_SECONDS"),
+    ({"IDEMPOTENCY_LEASE_SECONDS": "1", "PAYMENT_TIMEOUT_SECONDS": "2"}, "IDEMPOTENCY_LEASE_SECONDS"),
+    ({"LOG_FORMAT": "xml"}, "LOG_FORMAT"),
+    ({"DB_POOL_TIMEOUT_SECONDS": "0"}, "DB_POOL_TIMEOUT_SECONDS"),
+])
+def test_unsafe_combinations_and_bad_values_are_rejected(env, message):
+    with pytest.raises(ConfigError, match=message):
+        Settings.from_env({**BASE, **env})
+
+
+def test_operational_settings_are_read_from_the_environment():
+    s = Settings.from_env({**BASE, "LOG_FORMAT": "TEXT", "DB_POOL_TIMEOUT_SECONDS": "2.5",
+                           "DB_CONNECT_TIMEOUT_SECONDS": "3", "SAGA_LEASE_SECONDS": "20"})
+    assert (s.log_format, s.db_pool_timeout_s, s.db_connect_timeout_s, s.saga_lease_s) == ("text", 2.5, 3, 20)
+
+
+def test_process_actor_is_unique_per_worker_process():
+    actor = process_actor("app1", "recovery")
+    assert actor.startswith("app1:") and actor.endswith("/recovery")
+    assert actor.split(":")[1].split("/")[0] == str(__import__("os").getpid())
 
 
 def test_replica_id_falls_back_to_hostname():

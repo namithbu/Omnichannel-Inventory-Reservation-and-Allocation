@@ -27,6 +27,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from inventory.allocator import Plan, SearchLimits, StockLevel, Unfillable, allocate
 from inventory.db import run_tx
+from inventory.logs import event, tx_event
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +103,9 @@ async def reserve(
         stock, distances = await load_snapshot(pool, zone, list(lines))
         result = await asyncio.to_thread(allocate, lines, stock, distances, limits)
         if isinstance(result, Unfillable):
+            # A normal business outcome (thousands per flash sale): DEBUG, not INFO.
+            event(log, "reservation.out_of_stock", "cannot fill the cart from sellable stock", logging.DEBUG,
+                  zone=zone, shortfalls=result.shortfalls)
             return OutOfStock(result.shortfalls)
         plan = result
 
@@ -115,11 +119,12 @@ async def reserve(
         try:
             return await run_tx(pool, hold)
         except StockConflict as conflict:
-            log.info("reservation attempt %d/%d lost a race on (%s, %s); re-planning",
-                     attempt, max_attempts, conflict.sku, conflict.node_id)
+            event(log, "reservation.conflict", "stock changed since the snapshot; re-planning", logging.DEBUG,
+                  attempt=attempt, max_attempts=max_attempts, sku=conflict.sku, node_id=conflict.node_id)
             await asyncio.sleep(random.uniform(0, 0.005 * attempt))
 
-    log.warning("reservation gave up after %d contended attempts (zone %s)", max_attempts, zone)
+    event(log, "reservation.contended", f"gave up after {max_attempts} contended attempts", logging.WARNING,
+          zone=zone, attempts=max_attempts)
     return Contended(max_attempts)
 
 
@@ -192,6 +197,10 @@ async def apply_plan(conn: AsyncConnection, zone: str, plan: Plan, ttl_s: int) -
             "INSERT INTO reservation_lines (reservation_id, sku, node_id, qty) VALUES (%s, %s, %s, %s)",
             [(reservation_id, sku, node_id, qty) for sku, node_id, qty in picks],
         )
+    tx_event(log, "reservation.transition", "reservation created -> HELD (stock held)",
+             reservation_id=reservation_id, zone=zone, **{"from": None, "to": "HELD"},
+             units=sum(q for _, _, q in picks), shipments=plan.shipment_count, quality=plan.quality.value,
+             expires_at=expires_at)
     return reservation_id, expires_at
 
 

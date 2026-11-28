@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from inventory import idempotency
 from inventory.allocator import Plan, SearchLimits
 from inventory.config import Settings
+from inventory.logs import event
 from inventory.idempotency import Claim, KeyReused, LostOwnership, StillInProgress, StoredResponse
 from inventory.reservations import (
     Contended, OutOfStock, Reserved, UnknownSkus, UnknownZone, reserve,
@@ -124,13 +125,15 @@ async def process_reservation(pool: AsyncConnectionPool, settings: Settings, key
             return ApiResponse(state.status_code, state.body, {"Idempotent-Replayed": "true"})
         claim = state
         if claim.took_over:
-            log.warning("idempotency key %r: previous owner's lease expired; taking over", key)
+            event(log, "idempotency.takeover", "previous owner's claim expired; re-running", logging.WARNING,
+                  endpoint=ENDPOINT, idem_key=key)
         try:
             return await _execute(pool, settings, claim, zone, lines)
         except LostOwnership:
             # Our lease expired and another caller took over; our writes were rolled back. Report the new
             # owner's result rather than our own, so every caller with this key sees the same answer.
-            log.warning("idempotency key %r: ownership lost before completion; deferring to new owner", key)
+            event(log, "idempotency.lost_ownership", "claim taken over before completion; deferring to the new owner",
+                  logging.WARNING, endpoint=ENDPOINT, idem_key=key)
             continue
         except BaseException:
             # Database error, crash-like failure: nothing was committed. Release the claim so a retry runs

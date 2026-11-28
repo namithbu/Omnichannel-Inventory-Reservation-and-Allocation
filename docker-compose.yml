@@ -15,6 +15,14 @@ x-database-url: &database-url postgresql://${POSTGRES_USER:-inventory}:${POSTGRE
 x-app-env: &app-env
   DATABASE_URL: *database-url
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FORMAT: ${LOG_FORMAT:-json}
+  # Measured in Phase 10: 1 worker per replica queued ~99% of connection checkouts behind a CPU-bound event
+  # loop; 2 workers x pool 10 removed most of it. Connection budget: 2 replicas x 2 workers x 10 = 40,
+  # + payment mock 20, + tests/harness/migrate < Postgres max_connections (100).
+  WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}      # uvicorn worker processes per replica
+  DB_POOL_MIN: ${DB_POOL_MIN:-2}              # per worker process
+  DB_POOL_MAX: ${DB_POOL_MAX:-10}             # per worker process
+  DB_POOL_TIMEOUT_SECONDS: ${DB_POOL_TIMEOUT_SECONDS:-5}
   RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-300}
   SWEEP_INTERVAL_SECONDS: ${SWEEP_INTERVAL_SECONDS:-1}
   PAYMENT_URL: http://payment-mock:8000
@@ -70,6 +78,7 @@ services:
     build:
       context: ./app
       target: runtime
+    image: p1-inventory-migrate:local
     command: ["python", "-m", "inventory.migrate"]
     environment:
       DATABASE_URL: *database-url
@@ -80,6 +89,7 @@ services:
 
   app1:
     <<: *app
+    image: p1-inventory-app1:local
     environment:
       <<: *app-env
       REPLICA_ID: app1
@@ -88,6 +98,7 @@ services:
 
   app2:
     <<: *app
+    image: p1-inventory-app2:local
     environment:
       <<: *app-env
       REPLICA_ID: app2

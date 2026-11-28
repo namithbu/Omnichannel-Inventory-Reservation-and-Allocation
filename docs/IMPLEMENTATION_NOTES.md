@@ -407,3 +407,43 @@ recreated everything. Reliable sequence used from here on: `docker compose build
 - The phase brief arrived truncated after "6. Independent invariant checker"; the remaining scope (checker,
   chaos, allocation comparison, docs) follows the build guide's Phase 9.
 - Performance (p95 ≈ 8–10 s at 200 in flight) is analysed in TEST_RESULTS Phase 9 and left for Phase 10.
+
+## Phase 10 — Engineering hardening (2026-11-28)
+
+Every change below was driven by a reproduced failure or a measurement; numbers are in TEST_RESULTS Phase 10.
+
+### Issues, root causes, changes
+
+| # | Issue | Root cause (evidence) | Change |
+|---|---|---|---|
+| 1 | `docker compose up --build -d --wait` built new images but kept old containers (Phases 7–9) | Reproduced twice from a consistent state: new image `3716…` tagged, container kept `0ae8…`, no "Recreate". Engine uses the containerd image store; for services with `build:` and no `image:`, Compose v2.38 compared the container against the image it resolved *before* building | Explicit, distinct `image:` tags for `app1`, `app2`, `migrate` (`p1-inventory-<svc>:local`). Verified: two consecutive code-change + `up --build` cycles recreated every container with the newly built image; fresh `down -v` + `up --build` applies 001–003 |
+| 2 | p50 ≈ 2 s / p95 ≈ 8–10 s under 200 concurrent (Phase 9) | Two bottlenecks, measured separately: (a) **the load generator**: one Python process with 200 httpx connections; nginx measured p50 27 ms while the client reported 1.2 s; (b) **one uvicorn process per replica**: with a capable client the event loop was CPU-saturated and 10,883 of 10,950 connection checkouts queued (avg 261 ms each) | `WEB_CONCURRENCY=2` per replica, pool 10 per process; harness `load.py --processes 4` (same 5,000 requests, same 200 total concurrency) |
+| 3 | `CheckViolation` and other DB errors surfaced as FastAPI's plain-text 500 | No handler for `IntegrityError` / unexpected exceptions; deadlocks after retries also became 500 | `errors.py`: one JSON contract with request id; integrity violations logged at ERROR with SQLSTATE, constraint, table; workers classify their failures the same way |
+| 4 | Logs were free text; no correlation id; uvicorn access log duplicated nginx's | — | `logs.py`: JSON lines; `request_id` from nginx's `X-Request-Id` (echoed back); `order_id` on every order event; transition events emitted only after commit (`run_tx` buffers); `--no-access-log` |
+| 5 | Hard-coded pool/connect timeouts; nothing stopped unsafe timing combinations | — | `DB_POOL_TIMEOUT_SECONDS`, `DB_CONNECT_TIMEOUT_SECONDS`, `LOG_FORMAT`; cross-field validation (saga lease and idempotency lease must exceed the payment timeout) |
+| 6 | A stopping replica's in-flight orders waited out their 10 s lease | — | On graceful shutdown each process releases the leases it owns (`release_own_leases`) |
+| 7 | With several processes per container, all shared one lease-owner name | Actor was `app1/recovery` for every process | Actor is now per process: `app1:<pid>/recovery` |
+| 8 | No visibility into connection-pool pressure | — | `/healthz` includes per-process pool figures (size, idle, waiting now, total wait, timeouts, connections lost) |
+
+### Decisions and alternatives
+
+| Decision | Alternatives | Why |
+|---|---|---|
+| **2 workers × pool 10 per replica** (default) | 1 × 20 (Phase 9); 2 × 20; 4 × 10 | Measured (in-network, 4 generators): 1×20 app p50 1,035 ms / p95 2,524 ms; 2×10 57 / 1,667; 2×20 59 / 2,282 (bigger pool did not help); 4×10 47 / 1,446. 2→4 adds little; 2 keeps the connection budget (40) far below `max_connections` and is safe on a reviewer's smaller machine. `WEB_CONCURRENCY=4` stays a documented override |
+| **Explicit `image:` tags** | Document a two-step `build` + `up`; `--force-recreate` | Fixes the cause instead of asking every reviewer to remember a workaround; `--force-recreate` would also restart Postgres on every deploy |
+| **Keep the pool's `check_connection`** | Drop it (one round trip less per checkout) | It is what makes the first request after a Postgres restart succeed (re-verified: 3 dead connections replaced, 0 timeouts, next checkout 201). Not the bottleneck once workers > 1 |
+| **Keep nginx from re-sending POSTs** (`proxy_next_upstream error timeout`, no `non_idempotent`) | Add `non_idempotent` (safe in principle, every write has an Idempotency-Key) | Brief: never retry a POST blindly. A 502 tells the client to retry with the same key, which is the documented contract; verified for all 94 interrupted requests of the chaos run |
+| **Transition logs only after commit** | Log inside the transaction | A deadlock retry or a superseded step would otherwise appear in the logs as if it had happened |
+| **No metrics stack (Prometheus etc.)** | Add one | Out of scope for the assessment; structured logs + `/healthz` pool figures answer the operational questions asked |
+
+### Security review (no change needed unless stated)
+- Card tokens: stored in `orders` (needed to charge), never returned by any endpoint (Phase 8), never logged (verified: 0 of 167 log lines; integration test renders every record and scans it).
+- Owner tokens, lease fields, credentials: never logged or returned. Error bodies carry a code and a request id only; tracebacks stay in the log (tested).
+- Ports: only nginx (8080) listens on all interfaces; Postgres, replicas and the payment mock are bound to 127.0.0.1.
+- Development-only by design: default database credentials in compose (overridable via `.env`); the payment mock has no authentication; `/docs` (OpenAPI) is enabled; `FAULT_INJECTION` is never set in compose and logs a WARNING when enabled.
+- Containers run as a non-root user; dependencies pinned.
+
+### Remaining limitations
+- uvicorn's supervisor process prints two plain-text startup lines before the JSON-configured workers start.
+- A `SIGKILL`ed replica drops the requests in flight on it (92 in the Phase 10 chaos run, up from 1 in Phase 9 because the faster server now has ~100 requests genuinely in flight per replica instead of queued in the client). Clients get a 502 and must retry with the same key; verified safe.
+- On Windows/Docker Desktop, client-observed latency at 160 req/s is still ~8× nginx's own figure (port forwarding from host into the VM). Measured in-network, server-side p50 is 47–107 ms.

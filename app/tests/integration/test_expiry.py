@@ -160,7 +160,9 @@ def test_sweeper_survives_database_outage_and_resumes(world, caplog):
         return alive_during_outage
 
     assert asyncio.run(main()) is True
-    assert "expiry sweep failed" in caplog.text
+    # The failure is logged as a structured WARNING event (Phase 10 renamed the message, not the behaviour).
+    failures = [r for r in caplog.records if getattr(r, "fields", {}).get("event") == "sweeper.failed"]
+    assert failures and all(r.levelname == "WARNING" for r in failures)
     assert world.statuses() == {"EXPIRED": 2} and world.stock("A", "N1") == (2, 0, 0)
 
 

@@ -24,6 +24,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from inventory.checkout import CheckoutRequest, SagaContext, process_checkout
+from inventory.config import process_actor
 from inventory.idempotency import MAX_KEY_LENGTH, KeyReused, StillInProgress
 from inventory.reservations_api import MAX_LINES, MAX_QTY, LineIn, dumps, merge_lines, valid_key
 
@@ -69,7 +70,7 @@ async def checkout(
 
     state = request.app.state
     settings = state.settings
-    ctx = SagaContext(state.pool, settings, state.payments, f"{settings.replica_id}/checkout")
+    ctx = SagaContext(state.pool, settings, state.payments, process_actor(settings.replica_id, "checkout"))
     req = CheckoutRequest(body.card_token, body.reservation_id, body.zone, lines)
     fault = x_fault if settings.fault_injection else None
     try:

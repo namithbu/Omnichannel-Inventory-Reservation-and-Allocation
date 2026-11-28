@@ -2,7 +2,8 @@
 
 Aptos Intern Hiring 2027 coding assessment, problem P1.
 
-> **Status:** Phase 9 complete: the application (allocation engine, idempotent reservations with zero oversell,
+> **Status:** Phase 10 (hardening) complete — reliable rebuilds, 2 workers per replica, structured logs, a single
+> error contract, validated configuration. Phase 9: the application (allocation engine, idempotent reservations with zero oversell,
 > expiry sweeper, checkout saga with crash recovery on both replicas, read endpoints) and the assessment harness
 > (seed, load, replay, invariants, chaos, allocation benchmark). Every Definition of Done item passes — see
 > `docs/TEST_RESULTS.md`. See `docs/DESIGN.md` for the design.
@@ -30,6 +31,48 @@ docker compose down -v                # stop and delete the database (fresh star
 ```
 
 `docker compose up --build` (without `-d`) also works and keeps logs in the foreground.
+
+After changing code, the same `docker compose up --build -d --wait` rebuilds the images and recreates exactly the
+containers whose image changed (`app1`, `app2`, `migrate` have explicit image tags, which makes this reliable on
+Docker Desktop's containerd image store; see IMPLEMENTATION_NOTES Phase 10).
+
+## Configuration
+
+All settings are environment variables with safe defaults; override them in a `.env` file next to
+`docker-compose.yml` (no code change). Invalid values or unsafe combinations stop the replica at startup with a
+clear `ConfigError`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WEB_CONCURRENCY` | 2 | uvicorn worker processes per replica |
+| `DB_POOL_MIN` / `DB_POOL_MAX` | 2 / 10 | connections per worker process (2 replicas × 2 × 10 = 40 of Postgres's 100) |
+| `DB_POOL_TIMEOUT_SECONDS` / `DB_CONNECT_TIMEOUT_SECONDS` | 5 / 5 | wait for a pooled connection (then 503) / connect timeout |
+| `DB_STATEMENT_TIMEOUT_MS` | 10000 | per-statement limit |
+| `RESERVATION_TTL_SECONDS` / `SWEEP_INTERVAL_SECONDS` | 300 / 1 | hold duration / expiry sweeper cadence |
+| `PAYMENT_TIMEOUT_SECONDS` | 2 | charge timeout (an unanswered charge is UNKNOWN, never failed) |
+| `SAGA_LEASE_SECONDS` | 10 | order ownership; must exceed `PAYMENT_TIMEOUT_SECONDS` |
+| `UNKNOWN_DEADLINE_SECONDS` | 60 | how long an unreachable provider may hold stock before the order is voided |
+| `IDEMPOTENCY_LEASE_SECONDS` / `IDEMPOTENCY_WAIT_SECONDS` | 30 / 10 | claim protection / how long a duplicate waits |
+| `LOG_LEVEL` / `LOG_FORMAT` | INFO / json | `text` for human-readable local logs |
+| `PAYMENT_DECLINE_RATE` / `PAYMENT_TIMEOUT_RATE` / `PAYMENT_TIMEOUT_DELAY_SECONDS` | 0.15 / 0.05 / 5 | payment mock behaviour |
+| `FAULT_INJECTION` | off | test-only (lets `X-Fault` SIGKILL a process); never set in compose |
+
+## Logs and tracing
+
+Application logs are JSON, one object per line, e.g.
+```json
+{"ts":"2026-11-28T04:58:17.727+00:00","level":"INFO","replica":"app2","pid":9,"logger":"inventory.checkout",
+ "event":"order.transition","order_id":"f4858749-…","from":"PAYMENT_UNKNOWN","to":"PAID","actor":"app2:9/recovery",
+ "msg":"order PAYMENT_UNKNOWN -> PAID"}
+```
+- Follow one checkout across both replicas: `docker compose logs app1 app2 | grep <order_id>`.
+- Follow one HTTP request from nginx into the app: every response carries `X-Request-Id` (nginx's `$request_id`),
+  present in nginx's access line (`rid=`) and in the app's log lines.
+- Events: `reservation.transition`, `reservation.expired`, `order.transition`, `order.allocated`,
+  `payment.charge|query|void`, `recovery.outcome`, `idempotency.takeover|lost_ownership|deferred`,
+  `db.integrity_violation` (ERROR: a constraint fired, i.e. a defect), `sweeper.failed` / `recovery.failed`.
+  Transition events are written only after their transaction commits. Card tokens are never logged.
+- `GET /healthz` (per worker process) includes connection-pool figures: size, idle, waiting, total wait, timeouts.
 
 ## Services
 
@@ -176,7 +219,7 @@ py -3.13 -m venv %USERPROFILE%\.venvs\aptos-p1                  # Linux/macOS: p
 # then, from the repo root, with that python:
 python harness/seed.py --reset               # DESTRUCTIVE: wipes orders/stock/ledger, seeds 1,200 sellable units
 python harness/allocation_bench.py           # optimal vs greedy split rate via the API (+ brute-force check)
-python harness/load.py                       # 5,000 checkouts, 200 concurrent -> harness/out/results.jsonl
+python harness/load.py                       # 5,000 checkouts, 200 concurrent over 4 client processes -> results.jsonl
 python harness/check_invariants.py --settled 120   # wait for sagas, then every invariant (exit 1 on failure)
 python harness/replay.py                     # 500 recorded keys replayed: identical answers, nothing moves
 python harness/seed.py --reset && python harness/chaos.py   # kill -9 app1 mid-load; settle <= 6 min; invariants
@@ -236,7 +279,8 @@ cd app
 | A replica stays `unhealthy` | `curl localhost:8001/healthz` shows the reason: `db: unreachable` or `schema_behind_code` (run `docker compose up migrate`) |
 | `migrate` exits 1 with "modified after it was applied" | An applied migration file was edited. Revert it and put the change in a new numbered file |
 | A replica killed with `docker kill` does not come back | Expected: Docker treats `docker kill` as a manual stop. Run `docker compose start app1` |
-| After `up --build`, replicas stay unhealthy with `schema_behind_code`, or new endpoints return 404 | Compose built new images but kept old containers. Rebuild in two steps: `docker compose build` then `docker compose up -d --wait` |
+| A replica stays unhealthy with `schema_behind_code` | The schema is older than the code: run `docker compose up -d migrate` (fixed in Phase 10 for normal rebuilds; see above) |
+| `docker compose run --rm tests` runs old tests | The `tests` image is behind a profile; rebuild it with `docker compose run --rm --build tests` |
 | Containers flip to `unhealthy` while `/healthz` answers instantly | The host CPU is saturated (on the dev machine: OneDrive syncing a virtualenv inside the project). Keep virtualenvs out of synced folders |
 
 ## How to run the full system, known limits, next steps

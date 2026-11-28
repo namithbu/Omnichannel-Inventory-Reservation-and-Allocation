@@ -6,11 +6,11 @@ Every entry below was actually executed. Raw outputs of harness runs are stored 
 
 | Check | Definition of Done item | Command | Result |
 |---|---|---|---|
-| Unit + integration tests | Hard core covered by tests | `docker compose run --rm tests` | **250 passed** (Phase 8/9) + harness checker self-tests 9 passed |
-| 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | `python harness/load.py` then `python harness/check_invariants.py --settled 120` | **PASS**: 5,000 requests at concurrency 200 through nginx, 0 transport errors; all 18 checks pass; sold = 1,200 = every sellable unit, never more |
+| Unit + integration tests | Hard core covered by tests | `docker compose run --rm tests` | **272 passed** (Phase 10) + harness checker self-tests 9 passed |
+| 5,000 concurrent checkouts | `sold + reserved + available = initial` per SKU and node | `python harness/load.py` then `python harness/check_invariants.py --settled 120` | **PASS** (Phase 9 and again Phase 10: 160 req/s, 0 transport errors, sold = 1,200): 5,000 requests at concurrency 200 through nginx, 0 transport errors; all 18 checks pass; sold = 1,200 = every sellable unit, never more |
 | Safety stock / allocation validity | No node below safety stock; no allocation without stock | `check_invariants.py` | **PASS**: the 170 safety units are untouched; every shipment line has stock at its node; sold = shipped per SKU and node |
 | 500 idempotency replays | Identical responses, no new orders | `python harness/replay.py` | **PASS**: 500 / 500 byte-identical (409 × 446, 201 × 46, 402 × 7, 202 × 1), all flagged `Idempotent-Replayed`; orders, reservations, keys, stock and the provider ledger unchanged |
-| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | `python harness/chaos.py` | **PASS**: app1 SIGKILLed at 12.7 s during 5,000 checkouts + 60 abandoned carts; settled 290 s after the kill (driven by the 5-minute hold TTL); reserved 0; all invariants hold |
+| `kill -9` mid-run | Reserved stock = 0 after 6 minutes, invariants hold | `python harness/chaos.py` | **PASS** (Phase 10 rerun: settled 290.6 s after the kill, all invariants; the 94 requests cut off by the kill all resolved on retry with their keys). Phase 9: app1 SIGKILLed at 12.7 s during 5,000 checkouts + 60 abandoned carts; settled 290 s after the kill (driven by the 5-minute hold TTL); reserved 0; all invariants hold |
 | Allocation vs greedy | Split-shipment rate strictly below greedy | `python harness/allocation_bench.py` | **PASS**: 13.2 % vs 75.8 % (500 orders via the API on the same stock); 500 / 500 "optimal" plans confirmed by an independent brute-force search |
 ## Phase 2 — Infrastructure (2026-11-27)
 
@@ -362,3 +362,76 @@ active, host CPU 54–70 % (it also runs the load generator, VS Code and OneDriv
 req/s ≈ 3.4 s mean): latency is queueing on two single-process replicas (~15–25 ms of Python CPU per request),
 not contention. Candidates: more uvicorn workers per replica, fewer round trips per request (e.g. drop the
 per-checkout pool health check), and measuring on a Linux host.
+## Phase 10 — Engineering hardening (2026-11-28)
+
+### Automated tests
+| Command | Result |
+|---|---|
+| `docker compose run --rm tests` | **272 passed** (22 new) in 135.9 s; 1 warning (Starlette TestClient deprecation, third-party) |
+| `cd app && <venv>\python -m pytest` (Windows host) | **269 passed, 3 skipped** (the SIGKILL crash tests need Linux) |
+| `python -m pytest harness/tests` | **9 passed** |
+| Earlier runs during the phase | 2 failures, both fixed: (1) my new config rule "reservation TTL must exceed the payment timeout" rejected the existing valid test configuration — the rule was wrong (checkout leaves HELD before charging) and was removed, the existing test unchanged; (2) my new log test ran recovery with the handler's actor — test bug, fixed |
+
+New tests: `unit/test_logs.py` (JSON shape; events written only after commit; rolled-back and failed attempts log nothing), `unit/test_errors.py` (7 failure classes → status/code/level; integrity violations carry SQLSTATE/constraint/table; no internals in the body), `unit/test_config.py` (+6: unsafe combinations rejected, new settings, per-process actor), `integration/test_operations.py` (a checkout and a recovery-completed checkout produce exactly the expected committed transition chain with actors; **no record contains the card token**; shutdown releases only this process's leases and another process resumes the order). `integration/test_expiry.py::test_sweeper_survives_database_outage` now asserts the structured `sweeper.failed` WARNING event instead of the old message text (same behaviour asserted).
+
+### Compose rebuild issue — reproduced, fixed, verified
+| Step | Observed |
+|---|---|
+| Reproduce (old compose, code change + `up --build -d --wait`), twice | New image built and tagged (`0ae8…` → `3716…`), **container not recreated**, no "Recreate" printed, exit 0 |
+| Fix: explicit `image:` per built service; then two code-change + `up --build` cycles | Both cycles: `app1` recreated with the newly built image |
+| Final check from a running stack | `app1`, `app2`, `migrate` all recreated; running image IDs == freshly built image IDs |
+| Fresh environment (`down -v`, `up --build -d --wait`) | All healthy; migrate applied 001, 002, 003 |
+
+### Performance investigation
+Server-side figures come from nginx's own log (`rt` = at nginx, `urt` = in the application).
+
+Where the Phase 9 latency came from (same 5,000-checkout workload, fresh seed each run):
+
+| Run (Phase 9 server: 1 worker, pool 20) | Client p50 / p95 | nginx rt p50 / p95 | App urt p50 / p95 | req/s |
+|---|---|---|---|---|
+| 1 client process on the Windows host | 1,221 / 5,372 ms | 27 / 1,197 ms | 14 / 1,181 ms | 112 |
+| 1 client process inside the Docker network | 1,563 / 6,952 ms | 29 / 371 ms | 10 / 121 ms | 87 |
+| 4 client processes inside the Docker network | 954 / 1,946 ms | 940 / 1,776 ms | 942 / 1,770 ms | 214 |
+
+→ With one client process the server answers in tens of ms; the client itself is the bottleneck. With four, the
+server saturates: replicas at ~100 % of a core, Postgres 92 %.
+
+Server configurations (4 in-network client processes, 200 total concurrency):
+
+| Workers × pool | App urt p50 / p95 | Stock-taking checkouts p50 / p95 | 409 p95 | Connection checkouts that waited | App CPU avg | Postgres CPU avg / max |
+|---|---|---|---|---|---|---|
+| 1 × 20 (Phase 9) | 1,035 / 2,524 ms | 2,341 / 3,782 ms | 1,683 ms | **10,883 of 10,950, 2,864 s total** | 99 % | 90 / 203 % |
+| 2 × 10 (**new default**) | 57 / 1,667 ms | 1,567 / 2,952 ms | 783 ms | 1,450 of 7,351 and 1,316 of 3,636 | 131 % | 108 / 274 % |
+| 2 × 20 | 59 / 2,282 ms | 1,964 / 3,895 ms | 766 ms | 1,513 of 7,557 | 134 % | 142 / 403 % |
+| 4 × 10 | 47 / 1,446 ms | 1,296 / 2,807 ms | 281 ms | 346–561 per process | 136 % | 130 / 422 % |
+
+No lock waits were observed. The remaining stock-taking tail is buyers queueing for the same few hundred stock
+rows — the per-row locking that guarantees no oversell — and is not reduced at the cost of correctness.
+
+Before / after on the reviewer's path (host → nginx :8080, `python harness/load.py`):
+
+| | Client p50 / p95 / max | req/s | nginx rt p50 / p95 | App urt p50 / p95 | Transport errors |
+|---|---|---|---|---|---|
+| Phase 9 (1 worker × pool 20, 1 client process) | 1,692–2,363 / 7,811–10,082 / 27,209 ms | 58–78 | (not recorded) | — | 0 |
+| Phase 10, 1 client process | 1,837 / 8,410 / 26,946 ms | 71 | 52 / 192 ms | 27 / 105 ms | 0 |
+| **Phase 10, 4 client processes (default)** | **842 / 2,907 / 8,126 ms** | **160** | 107 / 1,971 ms | 84 / 2,024 ms | 0 |
+
+### Harness after hardening
+| Run | Result |
+|---|---|
+| `load.py` (4 processes) + `check_invariants.py --settled 120` | **18/18 PASS**; sold 1,200, reserved 0; CONFIRMED 496 / DECLINED 94 / FAILED 14 |
+| `replay.py` | **500/500 identical**, all flagged, footprint unchanged (status mix 409 × 431, 201 × 60, 402 × 5, 202 × 4) |
+| `allocation_bench.py` | **PASS**: 13.2 % vs 75.8 %; 500/500 "optimal" plans equal to brute force |
+| `chaos.py` | **PASS**: app1 SIGKILLed at 13.8 s; settled 290.6 s after the kill; reserved 0; all invariants. 92 × 502 + 2 transport errors (requests in flight on app1). All 94 retried with their keys: 24 × 201, 65 × 409 OUT_OF_STOCK, 4 × 402, 1 × 202; max one order per key; invariants still PASS |
+
+### Infrastructure and operations, verified on the live stack
+| Check | Observed |
+|---|---|
+| Postgres restart | Each replica's pool reported `connections_lost: 3`, 0 timeouts; next checkout 201 |
+| Graceful stop of app1 | Each worker logged `app.leases_released` then `app.stopped`; 20/20 requests served by app2; after `start`, 10/10 split |
+| Payment mock stopped | Checkout → 202 PAYMENT_UNKNOWN; replicas stayed healthy; after restart recovery reached PAYMENT_FAILED ("provider reported NOT_FOUND": the charge never reached the mock), stock released |
+| One checkout across replicas | app1 `PENDING → UNKNOWN` (charge UNKNOWN); 0.5 s later app2 recovery: query CHARGED → `PAID → CONFIRMED`, allocated — 8 events joined by `order_id`; request id joins nginx's access line |
+| Sensitive data | 167 app log lines: 0 contain `tok_`, `card_token` or `owner_token` |
+| Config without code change | `RESERVATION_TTL_SECONDS=120` → `app.started` shows 120; restored to 300 |
+| Unsafe config | `SAGA_LEASE_SECONDS=1` → startup fails with `ConfigError … must exceed PAYMENT_TIMEOUT_SECONDS` |
+| Pool under load | `/healthz` per-process figures used for the table above; no pool timeouts in any run |

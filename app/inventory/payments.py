@@ -12,6 +12,8 @@ from enum import StrEnum
 
 import httpx
 
+from inventory.logs import event
+
 log = logging.getLogger(__name__)
 
 
@@ -43,40 +45,47 @@ class PaymentClient:
         await self._http.aclose()
 
     async def charge(self, payment_ref: str, amount_minor: int, card_token: str) -> ChargeResult:
+        # The card token is sent to the provider and never logged.
         try:
             r = await self._http.post("/charges", json={
                 "payment_ref": payment_ref, "amount_minor": amount_minor, "card_token": card_token})
         except httpx.HTTPError as exc:
-            log.warning("charge %s: no answer (%s) -> outcome unknown", payment_ref, type(exc).__name__)
-            return ChargeResult.UNKNOWN
+            return self._log("charge", payment_ref, ChargeResult.UNKNOWN, transport_error=type(exc).__name__)
         status = _status(r) if r.status_code == 200 else None
         if status in ("CHARGED", "DECLINED"):
-            return ChargeResult(status)
+            return self._log("charge", payment_ref, ChargeResult(status), amount_minor=amount_minor)
         # 200 VOIDED (the ref was voided concurrently), 409, 5xx, 504...: let the authoritative query decide.
-        log.warning("charge %s: HTTP %s %s -> outcome unknown", payment_ref, r.status_code, status)
-        return ChargeResult.UNKNOWN
+        return self._log("charge", payment_ref, ChargeResult.UNKNOWN, http_status=r.status_code, provider_status=status)
 
     async def query(self, payment_ref: str) -> QueryResult:
         try:
             r = await self._http.get(f"/charges/{payment_ref}")
-        except httpx.HTTPError:
-            return QueryResult.UNREACHABLE
+        except httpx.HTTPError as exc:
+            return self._log("query", payment_ref, QueryResult.UNREACHABLE, transport_error=type(exc).__name__)
         status = _status(r)
         if r.status_code == 200 and status in ("CHARGED", "DECLINED", "VOIDED"):
-            return QueryResult(status)
+            return self._log("query", payment_ref, QueryResult(status))
         if r.status_code == 404 and status == "NOT_FOUND":
-            return QueryResult.NOT_FOUND
-        return QueryResult.UNREACHABLE
+            return self._log("query", payment_ref, QueryResult.NOT_FOUND)
+        return self._log("query", payment_ref, QueryResult.UNREACHABLE, http_status=r.status_code)
 
     async def void(self, payment_ref: str) -> VoidResult:
         try:
             r = await self._http.post(f"/charges/{payment_ref}/void")
-        except httpx.HTTPError:
-            return VoidResult.UNREACHABLE
+        except httpx.HTTPError as exc:
+            return self._log("void", payment_ref, VoidResult.UNREACHABLE, transport_error=type(exc).__name__)
         status = _status(r)
         if r.status_code == 200 and status in ("VOIDED", "DECLINED"):
-            return VoidResult(status)
-        return VoidResult.UNREACHABLE
+            return self._log("void", payment_ref, VoidResult(status))
+        return self._log("void", payment_ref, VoidResult.UNREACHABLE, http_status=r.status_code)
+
+    @staticmethod
+    def _log(operation: str, payment_ref: str, result, **fields):
+        uncertain = result.value in ("UNKNOWN", "UNREACHABLE")
+        event(log, f"payment.{operation}", f"payment {operation}: {result.value}",
+              logging.WARNING if uncertain else logging.INFO,
+              payment_ref=payment_ref, order_id=payment_ref, result=result.value, **fields)
+        return result
 
 
 def _status(response: httpx.Response) -> str | None:

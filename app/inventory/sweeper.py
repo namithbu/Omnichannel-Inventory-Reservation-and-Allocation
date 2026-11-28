@@ -20,6 +20,8 @@ from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
 from inventory.db import run_tx
+from inventory.errors import log_worker_failure
+from inventory.logs import tx_event
 from inventory.reservations import release_stock
 
 log = logging.getLogger(__name__)
@@ -51,6 +53,9 @@ async def sweep_expired(pool: AsyncConnectionPool, batch_size: int) -> int:
         )
         expired = [row[0] for row in await cur.fetchall()]
         await release_stock(conn, expired)
+        if expired:
+            tx_event(log, "reservation.expired", f"{len(expired)} reservation(s) HELD -> EXPIRED (stock returned)",
+                     count=len(expired), reservation_ids=expired, **{"from": "HELD", "to": "EXPIRED"})
         return len(expired)
 
     return await run_tx(pool, expire_batch)
@@ -66,11 +71,9 @@ async def run_sweeper(pool: AsyncConnectionPool, *, interval_s: float, batch_siz
             raise
         except Exception as exc:  # noqa: BLE001 - a background loop must survive any failure
             delay = min(max(delay, interval_s) * 2, MAX_BACKOFF_S)
-            log.warning("expiry sweep failed (%s: %s); retrying in %.1fs", type(exc).__name__, exc, delay)
+            log_worker_failure(log, "sweeper", exc, delay)
             await asyncio.sleep(delay)
             continue
-        if expired:
-            log.info("expired %d reservation(s)", expired)
         delay = interval_s
         if expired == batch_size:
             continue          # more are probably due: drain without waiting

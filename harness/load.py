@@ -2,6 +2,7 @@
 
   python harness/load.py                         # defaults: 5000 requests, concurrency 200, seed 1
   python harness/load.py --requests 500 --concurrency 50
+  python harness/load.py --processes 1           # single client process (as in Phase 9; client-bound)
 
 Each request: 1-3 random SKU lines (qty 1-2), a random delivery zone, card `tok_random` (the payment mock
 then declines ~15%, times out ~5%, deterministically per order), and its own Idempotency-Key.
@@ -18,6 +19,7 @@ import sys
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 
 import httpx
 
@@ -44,7 +46,33 @@ def classify(status: int | None, body: str | None) -> str:
     return {201: "confirmed", 202: "payment_unknown"}.get(status) or f"http_{status}" + (f"_{error}" if error else "")
 
 
-async def run(requests: list[dict], base_url: str, concurrency: int, timeout_s: float, results_path) -> list[dict]:
+def run_in_processes(requests: list[dict], base_url: str, concurrency: int, timeout_s: float, processes: int,
+                     results_path) -> list[dict]:
+    """Split the workload over several client processes.
+
+    Measured in Phase 10: one Python process driving 200 concurrent httpx requests saturates its own CPU at
+    ~90-110 req/s, so most of the latency it reports is queueing inside the generator (nginx measured p50
+    27 ms while the generator reported 1.2 s). Several processes, same total concurrency, measure the server."""
+    slices = [requests[i::processes] for i in range(processes)]
+    per_process = max(1, concurrency // processes)
+    if processes == 1:
+        records = asyncio.run(run(requests, base_url, concurrency, timeout_s))
+    else:
+        with ProcessPoolExecutor(max_workers=processes) as pool:
+            parts = pool.map(_run_slice, [(s, base_url, per_process, timeout_s) for s in slices])
+            records = [r for part in parts for r in part]
+    with open(results_path, "w", encoding="utf-8") as f:
+        for record in sorted(records, key=lambda r: r["key"]):
+            f.write(json.dumps(record) + "\n")
+    return records
+
+
+def _run_slice(args: tuple) -> list[dict]:
+    reqs, base_url, concurrency, timeout_s = args
+    return asyncio.run(run(reqs, base_url, concurrency, timeout_s))
+
+
+async def run(requests: list[dict], base_url: str, concurrency: int, timeout_s: float) -> list[dict]:
     sem = asyncio.Semaphore(concurrency)
     records: list[dict] = []
     limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
@@ -63,9 +91,6 @@ async def run(requests: list[dict], base_url: str, concurrency: int, timeout_s: 
                 record["outcome"] = classify(record["status"], record["body"])
                 records.append(record)
         await asyncio.gather(*[one(r) for r in requests])
-    with open(results_path, "w", encoding="utf-8") as f:
-        for record in sorted(records, key=lambda r: r["key"]):
-            f.write(json.dumps(record) + "\n")
     return records
 
 
@@ -100,9 +125,13 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=60.0, help="client timeout per request, seconds")
     ap.add_argument("--base-url", default=BASE_URL)
     ap.add_argument("--results", default="results.jsonl")
+    ap.add_argument("--processes", type=int, default=4,
+                    help="client processes sharing the total concurrency (1 = the Phase 9 single-process client)")
     args = ap.parse_args()
     if not 1 <= args.concurrency <= 200:
         ap.error("--concurrency must be between 1 and 200")
+    if not 1 <= args.processes <= args.concurrency:
+        ap.error("--processes must be between 1 and --concurrency")
 
     with connect() as conn:
         skus = [r[0] for r in conn.execute("SELECT sku FROM skus ORDER BY sku")]
@@ -114,9 +143,10 @@ def main() -> int:
     run_id = uuid.uuid4().hex[:8]
     requests = build_requests(args.requests, args.seed, skus, zones, run_id)
     results_path = out_path(args.results)
-    print(f"Sending {len(requests)} checkouts to {args.base_url} (concurrency {args.concurrency}, run {run_id}) ...")
+    print(f"Sending {len(requests)} checkouts to {args.base_url} (concurrency {args.concurrency} over "
+          f"{args.processes} client process(es), run {run_id}) ...")
     started = time.perf_counter()
-    records = asyncio.run(run(requests, args.base_url, args.concurrency, args.timeout, results_path))
+    records = run_in_processes(requests, args.base_url, args.concurrency, args.timeout, args.processes, results_path)
     summary = summarise(records, time.perf_counter() - started)
 
     out_path("load_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

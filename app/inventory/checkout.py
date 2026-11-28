@@ -42,6 +42,7 @@ from inventory import idempotency
 from inventory.allocator import SearchLimits
 from inventory.config import Settings
 from inventory.db import run_tx
+from inventory.logs import event, tx_event
 from inventory.idempotency import Claim, LostOwnership, StoredResponse
 from inventory.payments import ChargeResult, PaymentClient
 from inventory.reservations import (
@@ -113,13 +114,17 @@ async def process_checkout(ctx: SagaContext, key: str, req: CheckoutRequest, fau
         if isinstance(state, StoredResponse):
             return ApiResponse(state.status_code, state.body, {"Idempotent-Replayed": "true"})
         claim = state
+        if claim.took_over:
+            event(log, "idempotency.takeover", "previous owner's claim expired before an order existed; re-running",
+                  logging.WARNING, endpoint=ENDPOINT, idem_key=key)
         progress = {"started": False}
         try:
             return await _run(ctx, claim, req, fault, progress)
         except (LostOwnership, Superseded) as exc:
             # Someone else holds the outcome now (the recovery worker, or a newer key owner). Report what they
             # stored instead of our own view, so every caller with this key gets the same answer.
-            log.info("checkout key %r: %s; deferring to the stored response", key, type(exc).__name__)
+            event(log, "idempotency.deferred", "another actor holds this checkout's outcome; returning its answer",
+                  endpoint=ENDPOINT, idem_key=key, reason=type(exc).__name__)
             continue
         except BaseException:
             if not progress["started"]:
@@ -150,6 +155,8 @@ async def _run(ctx: SagaContext, claim: Claim, req: CheckoutRequest, fault: str 
             # Inline checkout: the reservation, the order and the key link commit together.
             await conn.execute("UPDATE reservations SET status = 'CHECKING_OUT', updated_at = now() "
                                "WHERE reservation_id = %s AND status = 'HELD'", (reserved.reservation_id,))
+            tx_event(log, "reservation.transition", "reservation HELD -> CHECKING_OUT",
+                     reservation_id=reserved.reservation_id, **{"from": "HELD", "to": "CHECKING_OUT"}, actor=ctx.actor)
             started["order"] = await _create_order(conn, claim, reserved.reservation_id, req.card_token,
                                                    ctx.actor, s.saga_lease_s)
         try:
@@ -196,7 +203,7 @@ async def _decided(ctx: SagaContext, claim: Claim, status_code: int, content: di
 def _maybe_crash(fault: str | None, point: str) -> None:
     """Test-only fault injection (FAULT_INJECTION=1 and an X-Fault header): die like `kill -9` at a saga step."""
     if fault == point:
-        log.critical("fault injection: SIGKILL at %s", point)
+        event(log, "app.fault_injected", f"fault injection: SIGKILL at {point}", logging.CRITICAL, point=point)
         os.kill(os.getpid(), getattr(signal, "SIGKILL", signal.SIGTERM))
 
 
@@ -219,6 +226,8 @@ async def start_checkout(conn: AsyncConnection, claim: Claim, reservation_id: uu
         if row is None:
             raise ReservationNotFound(reservation_id)
         raise ReservationNotActive(row[0], bool(row[1]))
+    tx_event(log, "reservation.transition", "reservation HELD -> CHECKING_OUT", reservation_id=reservation_id,
+             **{"from": "HELD", "to": "CHECKING_OUT"}, actor=actor)
     return await _create_order(conn, claim, reservation_id, card_token, actor, lease_s)
 
 
@@ -237,6 +246,9 @@ async def _create_order(conn: AsyncConnection, claim: Claim, reservation_id: uui
         """, (order_id, reservation_id, amount, card_token, str(order_id), actor, lease_s))
     await _event(conn, order_id, None, "PAYMENT_PENDING", actor)
     await idempotency.link_order(conn, claim, order_id)
+    tx_event(log, "order.transition", "order created -> PAYMENT_PENDING", order_id=order_id,
+             reservation_id=reservation_id, **{"from": None, "to": "PAYMENT_PENDING"}, actor=actor,
+             amount_minor=int(amount), idem_key=claim.key)
     return StartedOrder(order_id, reservation_id, int(amount), str(order_id))
 
 
@@ -253,6 +265,8 @@ async def _transition(conn: AsyncConnection, order_id: uuid.UUID, allowed: tuple
         f"UPDATE orders SET status = %s, updated_at = now(), failure_reason = COALESCE(%s, failure_reason)"
         f"{extra_sets} WHERE order_id = %s", (to, reason, order_id))
     await _event(conn, order_id, row[0], to, actor, {"reason": reason} if reason else None)
+    tx_event(log, "order.transition", f"order {row[0]} -> {to}", order_id=order_id, reservation_id=row[1],
+             **{"from": row[0], "to": to}, actor=actor, reason=reason)
     return {"from": row[0], "reservation_id": row[1], "amount_minor": row[2], "payment_ref": row[3]}
 
 
@@ -269,6 +283,8 @@ async def _release_reservation(conn: AsyncConnection, reservation_id: uuid.UUID)
     if cur.rowcount != 1:
         raise RuntimeError(f"reservation {reservation_id} was not CHECKING_OUT while its order was active")
     await release_stock(conn, [reservation_id])
+    tx_event(log, "reservation.transition", "reservation CHECKING_OUT -> RELEASED (stock returned)",
+             reservation_id=reservation_id, **{"from": "CHECKING_OUT", "to": "RELEASED"})
 
 
 async def _store(conn: AsyncConnection, claim: Claim | None, order_id: uuid.UUID, status_code: int,
@@ -330,6 +346,9 @@ async def confirm(conn: AsyncConnection, order_id: uuid.UUID, actor: str, claim:
                                 [(shipment_id, sku, qty) for sku, qty in node_lines])
         shipments.append({"node_id": node_id, "km": km,
                           "lines": [{"sku": sku, "qty": qty} for sku, qty in sorted(node_lines)]})
+    tx_event(log, "order.allocated", f"order allocated to {len(shipments)} shipment(s); reservation CONSUMED",
+             order_id=order_id, reservation_id=o["reservation_id"], actor=actor,
+             shipments=[{"node_id": s["node_id"], "units": sum(x["qty"] for x in s["lines"])} for s in shipments])
     return await _store(conn, claim, order_id, 201, {**_order_ref(order_id, "CONFIRMED", o), "shipments": shipments})
 
 
